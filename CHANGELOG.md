@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.22
+
+### Fixes
+
+- Gateway/webchat: keep a chat request open through model retries and fallbacks so a recovered reply reaches the original stream, and report failure when the attempts are exhausted.
+
 ## 2026.3.13-cortex.21
 
 ### Fixes

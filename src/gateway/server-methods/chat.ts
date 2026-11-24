@@ -12,6 +12,7 @@ import type { MsgContext } from "../../auto-reply/templating.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { createReplyPrefixOptions } from "../../channels/reply-prefix.js";
 import { resolveSessionFilePath } from "../../config/sessions.js";
+import { deferAgentRunErrors } from "../../infra/agent-events.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
 import { normalizeInputProvenance, type InputProvenance } from "../../sessions/input-provenance.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
@@ -1413,6 +1414,16 @@ export const chatHandlers: GatewayRequestHandlers = {
       });
 
       let agentRunStarted = false;
+      const lifecycle = deferAgentRunErrors(clientRunId, sessionKey, abortController.signal);
+      const cacheCompletion = (status: "ok" | "aborted") => {
+        setGatewayDedupeEntry({
+          dedupe: context.dedupe,
+          key: `chat:${clientRunId}`,
+          entry: { ts: Date.now(), ok: true, payload: { runId: clientRunId, status } },
+        });
+      };
+      const cacheAbort = () => cacheCompletion("aborted");
+      abortController.signal.addEventListener("abort", cacheAbort, { once: true });
       void dispatchInboundMessage({
         ctx,
         cfg,
@@ -1444,7 +1455,15 @@ export const chatHandlers: GatewayRequestHandlers = {
         },
       })
         .then(() => {
-          if (!agentRunStarted) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          // Dispatch may resolve with a user-facing failure reply rather than reject.
+          if (lifecycle.pendingError) {
+            const reason = lifecycle.pendingError.data.error;
+            throw new Error(typeof reason === "string" ? reason : "Agent run failed");
+          }
+          if (!agentRunStarted && !lifecycle.ended) {
             const combinedReply = finalReplyParts
               .map((part) => part.trim())
               .filter(Boolean)
@@ -1488,17 +1507,17 @@ export const chatHandlers: GatewayRequestHandlers = {
               message,
             });
           }
-          setGatewayDedupeEntry({
-            dedupe: context.dedupe,
-            key: `chat:${clientRunId}`,
-            entry: {
-              ts: Date.now(),
-              ok: true,
-              payload: { runId: clientRunId, status: "ok" as const },
-            },
-          });
+          cacheCompletion("ok");
         })
         .catch((err) => {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          if (lifecycle.ended) {
+            context.logGateway.warn(`webchat dispatch failed after final: ${formatForLog(err)}`);
+            cacheCompletion("ok");
+            return;
+          }
           const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
           setGatewayDedupeEntry({
             dedupe: context.dedupe,
@@ -1514,15 +1533,21 @@ export const chatHandlers: GatewayRequestHandlers = {
               error,
             },
           });
-          broadcastChatError({
-            context,
-            runId: clientRunId,
-            sessionKey: rawSessionKey,
-            errorMessage: String(err),
-          });
+          if (!lifecycle.pendingError) {
+            broadcastChatError({
+              context,
+              runId: clientRunId,
+              sessionKey: rawSessionKey,
+              errorMessage: String(err),
+            });
+          }
         })
         .finally(() => {
-          context.chatAbortControllers.delete(clientRunId);
+          abortController.signal.removeEventListener("abort", cacheAbort);
+          lifecycle.finish();
+          if (context.chatAbortControllers.get(clientRunId)?.controller === abortController) {
+            context.chatAbortControllers.delete(clientRunId);
+          }
         });
     } catch (err) {
       const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));

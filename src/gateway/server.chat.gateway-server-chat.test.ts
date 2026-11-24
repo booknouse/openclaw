@@ -620,6 +620,83 @@ describe("gateway server chat", () => {
     });
   });
 
+  test.each(["recovered", "exhausted", "cancelled"] as const)(
+    "delivers a single terminal result after a provider error (%s)",
+    async (outcome) => {
+      await withMainSessionStore(async () => {
+        const runId = `idem-chat-retry-${outcome}`;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let attempted!: () => void;
+        const attemptFailed = new Promise<void>((resolve) => {
+          attempted = resolve;
+        });
+        const terminals: string[] = [];
+        const observe = (raw: Buffer) => {
+          const { event, payload } = JSON.parse(raw.toString());
+          if (event === "chat" && payload.runId === runId && payload.state !== "delta") {
+            terminals.push(payload.state);
+          }
+        };
+        ws.on("message", observe);
+        const lifecycle = (phase: string, extra: Record<string, unknown> = {}) =>
+          emitAgentEvent({
+            runId,
+            sessionKey: "agent:main:main",
+            stream: "lifecycle",
+            data: { phase, ...extra },
+          });
+        vi.mocked(getReplyFromConfig).mockImplementationOnce(async (_ctx, opts) => {
+          opts?.onAgentRunStart?.(runId);
+          lifecycle("start");
+          lifecycle("error", { error: "HTTP 502", endedAt: Date.now() });
+          attempted();
+          await gate;
+          if (outcome !== "exhausted") {
+            lifecycle("start");
+            emitAgentEvent({
+              runId,
+              sessionKey: "agent:main:main",
+              stream: "assistant",
+              data: { text: "recovered answer" },
+            });
+            lifecycle("end", { endedAt: Date.now() });
+          }
+          return undefined;
+        });
+        try {
+          await sendChatAndExpectStarted(runId, "test retry");
+          await attemptFailed;
+          expectAgentWaitTimeout(await rpcReq(ws, "agent.wait", { runId, timeoutMs: 40 }));
+          expect(terminals).toEqual([]);
+          if (outcome === "cancelled") {
+            await abortChatRun(runId);
+          }
+          release();
+          const state = { recovered: "final", exhausted: "error", cancelled: "aborted" }[outcome];
+          await vi.waitFor(() => expect(terminals).toEqual([state]));
+          const waited = await rpcReq(ws, "agent.wait", { runId, timeoutMs: 1000 });
+          expect(waited.payload?.status).toBe(outcome === "recovered" ? "ok" : "error");
+          const again = await rpcReq(ws, "chat.send", {
+            sessionKey: "main",
+            message: "test retry",
+            idempotencyKey: runId,
+          });
+          expect(again.ok).toBe(outcome !== "exhausted");
+          if (again.ok) {
+            expect(again.payload?.status).toBe(outcome === "cancelled" ? "aborted" : "ok");
+          }
+          expect(terminals).toEqual([state]);
+        } finally {
+          release();
+          ws.off("message", observe);
+        }
+      });
+    },
+  );
+
   test("agent.wait keeps lifecycle wait active while same-runId chat.send is active", async () => {
     await withMainSessionStore(async () => {
       const runId = "idem-wait-chat-active-with-agent-lifecycle";

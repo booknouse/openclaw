@@ -96,6 +96,9 @@ export function readTerminalSnapshotFromDedupeEntry(
       error: status === "timeout" ? errorMessage : undefined,
     };
   }
+  if (status === "aborted") {
+    return { status: "error", startedAt, endedAt, error: errorMessage ?? "aborted" };
+  }
   if (status === "error" || !entry.ok) {
     return {
       status: "error",

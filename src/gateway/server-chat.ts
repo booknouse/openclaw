@@ -585,6 +585,13 @@ export function createAgentEventHandler({
     const lifecyclePhase =
       evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
 
+    if (lifecyclePhase === "start" && evt.data.retryAfterError === true) {
+      // A new attempt produces its own answer. Never append it to a failed partial.
+      chatRunState.buffers.delete(clientRunId);
+      chatRunState.deltaLastBroadcastLen.delete(clientRunId);
+      chatRunState.deltaSentAt.delete(clientRunId);
+    }
+
     if (isControlUiVisible && sessionKey) {
       // Send tool events to node/channel subscribers only when verbose is enabled;
       // WS clients already received the event above via broadcastToConnIds.

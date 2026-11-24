@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   clearAgentRunContext,
+  deferAgentRunErrors,
   emitAgentEvent,
   getAgentRunContext,
   onAgentEvent,
@@ -9,6 +10,39 @@ import {
 } from "./agent-events.js";
 
 describe("agent-events sequencing", () => {
+  test("defers only the owning chat's error and preserves terminal metadata", () => {
+    const runId = "deferred-owner";
+    const owner = "session-owner";
+    const scope = deferAgentRunErrors(runId, owner, new AbortController().signal);
+    const seen: Array<[string | undefined, number, unknown]> = [];
+    const stop = onAgentEvent((event) => {
+      if (event.runId === runId) {
+        seen.push([event.sessionKey, event.seq, event.data.errorCode]);
+      }
+    });
+    const failure = (sessionKey: string, errorCode: string) =>
+      emitAgentEvent({
+        runId,
+        sessionKey,
+        stream: "lifecycle",
+        data: { phase: "error", errorCode },
+      });
+    try {
+      failure(owner, "first");
+      failure("other-session", "unrelated");
+      failure(owner, "exhausted");
+      expect(seen).toEqual([["other-session", 1, "unrelated"]]);
+      scope.finish();
+      expect(seen).toEqual([
+        ["other-session", 1, "unrelated"],
+        [owner, 2, "exhausted"],
+      ]);
+    } finally {
+      scope.finish();
+      stop();
+    }
+  });
+
   test("stores and clears run context", async () => {
     resetAgentRunContextForTest();
     registerAgentRunContext("run-1", { sessionKey: "main" });

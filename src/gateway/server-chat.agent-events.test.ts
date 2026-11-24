@@ -163,6 +163,26 @@ describe("agent event handler", () => {
     );
   });
 
+  it("publishes only the retried answer after a failed attempt streamed partial text", () => {
+    const h = createHarness();
+    const runId = "retry-after-partial";
+    h.chatRunState.registry.add(runId, { clientRunId: "original", sessionKey: "session" });
+    const emit = (seq: number, stream: string, data: Record<string, unknown>) =>
+      h.handler({ runId, seq, stream, data, ts: Date.now() });
+    emit(1, "assistant", { text: "discarded prefix", delta: "discarded prefix" });
+    emit(2, "lifecycle", { phase: "start", retryAfterError: true });
+    emit(3, "assistant", { text: "actual answer", delta: "actual answer" });
+    emit(4, "lifecycle", { phase: "end" });
+    const finals = chatBroadcastCalls(h.broadcast).filter(
+      ([, payload]) => payload.state === "final",
+    );
+    expect(finals).toHaveLength(1);
+    expect(finals[0][1]).toMatchObject({
+      runId: "original",
+      message: { content: [{ type: "text", text: "actual answer" }] },
+    });
+  });
+
   function emitRun1AssistantText(
     harness: ReturnType<typeof createHarness>,
     text: string,

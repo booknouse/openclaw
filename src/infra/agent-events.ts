@@ -23,6 +23,37 @@ export type AgentRunContext = {
 const seqByRun = new Map<string, number>();
 const listeners = new Set<(evt: AgentEventPayload) => void>();
 const runContextById = new Map<string, AgentRunContext>();
+type AgentEvent = Omit<AgentEventPayload, "seq" | "ts">;
+type ChatRunLifecycle = {
+  sessionKey: string;
+  signal: AbortSignal;
+  error?: AgentEvent;
+  ended: boolean;
+};
+const chatRunLifecycles = new Map<string, ChatRunLifecycle>();
+
+// Pi emits agent_end before it decides to retry. Keep an attempt error private
+// until chat dispatch has also finished its provider fallback and HTTP retries.
+export function deferAgentRunErrors(runId: string, sessionKey: string, signal: AbortSignal) {
+  const run: ChatRunLifecycle = { sessionKey, signal, ended: false };
+  chatRunLifecycles.set(runId, run);
+  return {
+    get pendingError() {
+      return signal.aborted ? undefined : run.error;
+    },
+    get ended() {
+      return run.ended;
+    },
+    finish() {
+      if (chatRunLifecycles.get(runId) === run) {
+        chatRunLifecycles.delete(runId);
+        if (run.error && !signal.aborted) {
+          emitAgentEvent({ ...run.error, sessionKey: run.error.sessionKey ?? sessionKey });
+        }
+      }
+    },
+  };
+}
 
 export function registerAgentRunContext(runId: string, context: AgentRunContext) {
   if (!runId) {
@@ -59,7 +90,30 @@ export function resetAgentRunContextForTest() {
   runContextById.clear();
 }
 
-export function emitAgentEvent(event: Omit<AgentEventPayload, "seq" | "ts">) {
+export function emitAgentEvent(event: AgentEvent) {
+  const owner = chatRunLifecycles.get(event.runId);
+  const chat = !event.sessionKey || event.sessionKey === owner?.sessionKey ? owner : undefined;
+  if (chat?.ended && chat.signal.aborted) {
+    return;
+  }
+  if (chat?.error && event.stream === "lifecycle" && event.data.phase === "start") {
+    event = { ...event, data: { ...event.data, retryAfterError: true } };
+  }
+  if (
+    chat &&
+    event.stream === "lifecycle" &&
+    (event.data.phase === "end" || event.data.phase === "error")
+  ) {
+    if (chat.ended) {
+      return;
+    }
+    if (event.data.phase === "error" && !chat.signal.aborted) {
+      chat.error = event;
+      return;
+    }
+    chat.error = undefined;
+    chat.ended = true;
+  }
   const nextSeq = (seqByRun.get(event.runId) ?? 0) + 1;
   seqByRun.set(event.runId, nextSeq);
   const context = runContextById.get(event.runId);
