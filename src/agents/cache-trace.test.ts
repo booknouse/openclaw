@@ -1,10 +1,58 @@
 import crypto from "node:crypto";
-import { describe, expect, it } from "vitest";
+import type { StreamFn } from "@mariozechner/pi-agent-core";
+import { Type } from "@sinclair/typebox";
+import { describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { resolveUserPath } from "../utils.js";
 import { createCacheTrace } from "./cache-trace.js";
 
 describe("createCacheTrace", () => {
+  it("traces the stream system prompt and tool fingerprints without capturing content", async () => {
+    const lines: string[] = [];
+    const trace = createCacheTrace({
+      cfg: {
+        diagnostics: {
+          cacheTrace: {
+            enabled: true,
+            includeSystem: false,
+            includeMessages: false,
+            includePrompt: false,
+          },
+        },
+      },
+      env: {},
+      writer: { filePath: "memory", write: (line) => lines.push(line) },
+    })!;
+    const base = vi.fn<StreamFn>();
+    const wrapped = trace.wrapStreamFn(base);
+    const model = {
+      id: "test",
+      provider: "test",
+      api: "openai-completions",
+    } as Parameters<StreamFn>[0];
+    const context: Parameters<StreamFn>[1] = {
+      systemPrompt: "private system",
+      messages: [],
+      tools: [{ name: "private_tool", description: "private schema", parameters: Type.Object({}) }],
+    };
+    await wrapped(model, context);
+    await wrapped(model, { ...context, systemPrompt: "changed system" });
+    await wrapped(model, { ...context, tools: [] });
+    expect(base).toHaveBeenNthCalledWith(1, model, context, undefined);
+    const [first, changedSystem, changedTools] = lines.map((line) => JSON.parse(line));
+    expect(first.systemDigest).toBe(
+      crypto.createHash("sha256").update(JSON.stringify(context.systemPrompt)).digest("hex"),
+    );
+    expect(changedSystem.systemDigest).not.toBe(first.systemDigest);
+    expect(first.toolCount).toBe(1);
+    expect(first.toolsDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(changedSystem.toolsDigest).toBe(first.toolsDigest);
+    expect(changedTools.toolsDigest).not.toBe(first.toolsDigest);
+    expect(first).not.toHaveProperty("system");
+    expect(first).not.toHaveProperty("messages");
+    expect(lines.join("")).not.toMatch(/private system|private_tool|private schema/);
+  });
+
   it("returns null when diagnostics cache tracing is disabled", () => {
     const trace = createCacheTrace({
       cfg: {} as OpenClawConfig,

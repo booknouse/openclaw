@@ -5,6 +5,38 @@ import { buildSubagentSystemPrompt } from "./subagent-announce.js";
 import { buildAgentSystemPrompt, buildRuntimeLine } from "./system-prompt.js";
 
 describe("buildAgentSystemPrompt", () => {
+  it("keeps equivalent capability sets byte-identical without changing workspace content", () => {
+    const base = {
+      workspaceDir: "/tmp/openclaw",
+      contextFiles: [{ path: "AGENTS.md", content: "literal  \r\n  indentation" }],
+    };
+    const first = buildAgentSystemPrompt({
+      ...base,
+      runtimeInfo: {
+        channel: "webchat",
+        capabilities: [" InlineButtons ", "FILES", "files", ""],
+      },
+    });
+    const second = buildAgentSystemPrompt({
+      ...base,
+      runtimeInfo: {
+        channel: "webchat",
+        capabilities: ["files", "inlinebuttons"],
+      },
+    });
+    expect(first).toBe(second);
+    expect(first).toContain("literal  \r\n  indentation");
+    expect(first).not.toBe(
+      buildAgentSystemPrompt({
+        ...base,
+        runtimeInfo: {
+          channel: "webchat",
+          capabilities: ["files"],
+        },
+      }),
+    );
+  });
+
   it("provides current-session recall even without a memory index", () => {
     const prompt = buildAgentSystemPrompt({
       workspaceDir: "/tmp/openclaw",
@@ -593,7 +625,7 @@ describe("buildAgentSystemPrompt", () => {
     });
 
     expect(prompt).toContain("channel=telegram");
-    expect(prompt).toContain("capabilities=inlineButtons");
+    expect(prompt).toContain("capabilities=inlinebuttons");
   });
 
   it("includes agent id in runtime when provided", () => {
@@ -648,7 +680,7 @@ describe("buildAgentSystemPrompt", () => {
     expect(line).toContain("model=anthropic/claude");
     expect(line).toContain("default_model=anthropic/claude-opus-4-5");
     expect(line).toContain("channel=telegram");
-    expect(line).toContain("capabilities=inlineButtons");
+    expect(line).toContain("capabilities=inlinebuttons");
     expect(line).toContain("thinking=low");
   });
 

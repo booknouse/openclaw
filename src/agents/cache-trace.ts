@@ -40,6 +40,8 @@ export type CacheTraceEvent = {
   messageFingerprints?: string[];
   messagesDigest?: string;
   systemDigest?: string;
+  toolCount?: number;
+  toolsDigest?: string;
   note?: string;
   error?: string;
 };
@@ -47,7 +49,10 @@ export type CacheTraceEvent = {
 export type CacheTrace = {
   enabled: true;
   filePath: string;
-  recordStage: (stage: CacheTraceStage, payload?: Partial<CacheTraceEvent>) => void;
+  recordStage: (
+    stage: CacheTraceStage,
+    payload?: Partial<CacheTraceEvent> & { tools?: unknown[] },
+  ) => void;
   wrapStreamFn: (streamFn: StreamFn) => StreamFn;
 };
 
@@ -197,9 +202,16 @@ export function createCacheTrace(params: CacheTraceInit): CacheTrace | null {
     if (payload.prompt !== undefined && cfg.includePrompt) {
       event.prompt = payload.prompt;
     }
-    if (payload.system !== undefined && cfg.includeSystem) {
-      event.system = payload.system;
+    if (payload.system !== undefined) {
+      // Fingerprints remain useful when prompt content capture is disabled.
       event.systemDigest = digest(payload.system);
+      if (cfg.includeSystem) {
+        event.system = payload.system;
+      }
+    }
+    if (Array.isArray(payload.tools)) {
+      event.toolCount = payload.tools.length;
+      event.toolsDigest = digest(payload.tools);
     }
     if (payload.options) {
       event.options = redactImageDataForDiagnostics(payload.options) as Record<string, unknown>;
@@ -242,7 +254,8 @@ export function createCacheTrace(params: CacheTraceInit): CacheTrace | null {
           provider: model?.provider,
           api: model?.api,
         },
-        system: (context as { system?: unknown }).system,
+        system: context.systemPrompt,
+        tools: context.tools ?? [],
         messages: (context as { messages?: AgentMessage[] }).messages ?? [],
         options: (options ?? {}) as Record<string, unknown>,
       });

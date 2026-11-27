@@ -107,6 +107,30 @@ describe("resolvePromptBuildHookResult", () => {
 });
 
 describe("composeSystemPromptWithHookContext", () => {
+  it("normalizes hook formatting without moving instructions or rewriting the base prompt", () => {
+    const base = "base\r\n  literal  \r\nend";
+    const first = composeSystemPromptWithHookContext({
+      baseSystemPrompt: base,
+      prependSystemContext: "  rule A  \r\n  rule B\r\n",
+      appendSystemContext: "rule C\t\r\nrule D ",
+    });
+    expect(first).toBe(
+      composeSystemPromptWithHookContext({
+        baseSystemPrompt: base,
+        prependSystemContext: "rule A\n  rule B",
+        appendSystemContext: "rule C\nrule D",
+      }),
+    );
+    expect(first).toBe(`rule A\n  rule B\n\n${base}\n\nrule C\nrule D`);
+    expect(first).not.toBe(
+      composeSystemPromptWithHookContext({
+        baseSystemPrompt: base,
+        prependSystemContext: "different rule",
+        appendSystemContext: "rule C\nrule D",
+      }),
+    );
+  });
+
   it("returns undefined when no hook system context is provided", () => {
     expect(composeSystemPromptWithHookContext({ baseSystemPrompt: "base" })).toBeUndefined();
   });

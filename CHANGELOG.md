@@ -24,6 +24,17 @@ Docs: https://docs.openclaw.ai
 - Classifier outages or missing classifier configuration now keep execution on the primary model, which may increase cost compared with forced worker delegation. Positive secondary classification continues to run on the secondary model.
 - Responses fix requires the tracked pi-ai 0.58.0 patch. Install this checkout with `pnpm install --frozen-lockfile`; copying only dist or using npm alone does not apply pnpm dependency patches. Bun patch metadata is also included, but Bun installation has not been verified.
 
+## 2026.3.13-cortex.20
+
+### Fixes
+
+- Agents/prompt caching: normalize plugin system-context line endings and trailing whitespace, and stabilize runtime capability casing, duplicates, and ordering without rewriting workspace content or changing instruction priority.
+- Diagnostics/cache: read the SDK system prompt from the correct field and retain system and tool-definition fingerprints when content capture is disabled, making prompt changes observable without recording tool schemas.
+
+### Upgrade notes
+
+- Keeps cortex.19 remote-wait and cancellation behavior and its Server/plugin prerequisites. The existing remote-tool stable-prefix fix remains required; this package does not migrate hidden runtime context or enable tracing. The first request after normalized prompts change may rebuild the cache.
+
 ## 2026.3.13-cortex.19
 
 ### Fixes
