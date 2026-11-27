@@ -8,6 +8,7 @@ import type { WorkspaceBootstrapFile } from "./workspace.js";
 
 vi.mock("./workspace.js", () => ({
   loadWorkspaceBootstrapFiles: vi.fn(),
+  loadWorkspaceMemoryBootstrapFile: vi.fn(async () => null),
 }));
 
 import { loadWorkspaceBootstrapFiles } from "./workspace.js";
@@ -52,6 +53,32 @@ describe("getOrLoadBootstrapFiles", () => {
 
     expect(result).toBe(files);
     expect(mockLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares an in-flight snapshot and retries a failed load", async () => {
+    const params = { workspaceDir: "/ws", sessionKey: "sk" };
+    let rejectLoad!: (error: Error) => void;
+    mockLoad.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectLoad = reject;
+      }),
+    );
+    const first = getOrLoadBootstrapFiles(params);
+    const second = getOrLoadBootstrapFiles(params);
+    const outcomes = Promise.allSettled([first, second]);
+
+    expect(mockLoad).toHaveBeenCalledTimes(1);
+    rejectLoad(new Error("unavailable"));
+    expect((await outcomes).map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(await getOrLoadBootstrapFiles(params)).toBe(files);
+    expect(mockLoad).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads the snapshot when a session moves to a different workspace", async () => {
+    const moved = [makeFile("AGENTS.md", "# Other workspace")];
+    mockLoad.mockResolvedValueOnce(files).mockResolvedValueOnce(moved);
+    await getOrLoadBootstrapFiles({ workspaceDir: "/ws", sessionKey: "sk" });
+    expect(await getOrLoadBootstrapFiles({ workspaceDir: "/other", sessionKey: "sk" })).toBe(moved);
   });
 
   it("different session keys get independent caches", async () => {

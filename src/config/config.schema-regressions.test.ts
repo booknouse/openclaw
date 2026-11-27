@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { validateConfigObject } from "./config.js";
 
 describe("config schema regressions", () => {
+  it("validates memory prompt placement on a model catalog entry", () => {
+    function validate(memoryPromptMode: unknown) {
+      return validateConfigObject({
+        agents: { defaults: { models: { "relay/model": { alias: "chat", memoryPromptMode } } } },
+      });
+    }
+    expect(validate("inline").ok).toBe(true);
+    expect(validate("turn-tail").ok).toBe(true);
+    expect(validate("always").ok).toBe(false);
+  });
+
   it("accepts nested telegram groupPolicy overrides", () => {
     const res = validateConfigObject({
       channels: {

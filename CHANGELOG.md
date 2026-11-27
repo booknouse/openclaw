@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.23
+
+### Changes
+
+- Agents/memory: refresh the workspace memory index on each eligible turn so open sessions pick up edits and compacted indexes.
+- Agents/files: limit the root memory index to 1,500 characters for write and edit operations. Detect conflicting overwrites and preserve a verified archive when shortening a legacy oversized index.
+- Agents/Responses: add the per-model `memoryPromptMode: "turn-tail"` option for full-input SDK requests. It sends eligible memory changes at the user turn and preserves the previous prompt prefix when possible. The default is `inline`.
+
 ## 2026.3.13-cortex.22
 
 ### Fixes

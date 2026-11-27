@@ -61,6 +61,12 @@ import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
 import { resolveOpenClawDocsPath } from "../../docs-path.js";
 import { isTimeoutError } from "../../failover-error.js";
 import { resolveImageSanitizationLimits } from "../../image-sanitization.js";
+import { resolveMemoryPromptMode } from "../../memory-prompt-mode.js";
+import {
+  clearMemoryTurnTailSeries,
+  prepareMemoryTurnTail,
+  wrapStreamWithMemoryTurnTail,
+} from "../../memory-turn-tail.js";
 import { resolveModelAuthMode } from "../../model-auth.js";
 import { applyCostRoutingToolPolicy, resolveCostRoutingModels } from "../../model-routing.js";
 import { normalizeProviderId, resolveDefaultModelForAgent } from "../../model-selection.js";
@@ -1988,6 +1994,9 @@ export async function runEmbeddedAttempt(
         activeSession.agent.streamFn = streamSimple;
       }
 
+      // The native WebSocket path may send only tool results via previous_response_id.
+      const fullInputResponses =
+        params.model.api === "openai-responses" && activeSession.agent.streamFn === streamSimple;
       activeSession.agent.streamFn = wrapStreamWithAgentUserAgent(
         activeSession.agent.streamFn,
         sessionAgentId,
@@ -2272,6 +2281,46 @@ export async function runEmbeddedAttempt(
           );
         });
       };
+
+      const memorySession = JSON.stringify([sessionAgentId, sandboxSessionKey, params.sessionId]);
+      const tailMemory =
+        fullInputResponses &&
+        promptMode === "full" &&
+        params.trigger !== "memory" &&
+        resolveMemoryPromptMode(params.config, params.model) === "turn-tail"
+          ? prepareMemoryTurnTail({
+              workspaceDir: effectiveWorkspace,
+              contextFiles,
+              bootstrapFiles: hookAdjustedBootstrapFiles,
+            })
+          : undefined;
+      if (tailMemory) {
+        const otherContextChars =
+          contextFiles.reduce((sum, file) => sum + file.content.length, 0) -
+          tailMemory.memory.length;
+        activeSession.agent.streamFn = wrapStreamWithMemoryTurnTail(activeSession.agent.streamFn, {
+          ...tailMemory,
+          route: params.model,
+          replayMaxChars: Math.min(bootstrapMaxChars, bootstrapTotalMaxChars - otherContextChars),
+          sessionKey: memorySession,
+          epoch: () =>
+            JSON.stringify([
+              effectiveWorkspace,
+              params.sessionFile,
+              params.model.provider,
+              params.model.id,
+              params.model.baseUrl,
+              params.authProfileId,
+              params.agentAccountId,
+              params.senderId,
+              activeSession.sessionManager
+                .getBranch()
+                .findLast((entry) => entry.type === "compaction")?.id,
+            ]),
+        });
+      } else {
+        clearMemoryTurnTailSeries(memorySession);
+      }
 
       activeSession.agent.streamFn = wrapStreamWithResponsesToolScope(activeSession.agent.streamFn);
 

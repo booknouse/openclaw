@@ -1,19 +1,35 @@
-import { loadWorkspaceBootstrapFiles, type WorkspaceBootstrapFile } from "./workspace.js";
+import {
+  loadWorkspaceBootstrapFiles,
+  loadWorkspaceMemoryBootstrapFile,
+  type WorkspaceBootstrapFile,
+} from "./workspace.js";
 
-const cache = new Map<string, WorkspaceBootstrapFile[]>();
+type BootstrapSnapshot = { workspaceDir: string; files: Promise<WorkspaceBootstrapFile[]> };
+const cache = new Map<string, BootstrapSnapshot>();
 
 export async function getOrLoadBootstrapFiles(params: {
   workspaceDir: string;
   sessionKey: string;
+  includeMemory?: boolean;
 }): Promise<WorkspaceBootstrapFile[]> {
-  const existing = cache.get(params.sessionKey);
-  if (existing) {
-    return existing;
+  const { workspaceDir, sessionKey } = params;
+  let snapshot = cache.get(sessionKey);
+  if (!snapshot || snapshot.workspaceDir !== workspaceDir) {
+    const files = loadWorkspaceBootstrapFiles(workspaceDir, { includeMemory: false });
+    snapshot = { workspaceDir, files };
+    cache.set(sessionKey, snapshot);
+    files.catch(() => {
+      if (cache.get(sessionKey) === snapshot) {
+        cache.delete(sessionKey);
+      }
+    });
   }
 
-  const files = await loadWorkspaceBootstrapFiles(params.workspaceDir);
-  cache.set(params.sessionKey, files);
-  return files;
+  // Static instructions stay pinned for this session. Memory is a mutable index.
+  const files = await snapshot.files;
+  const memory =
+    params.includeMemory !== false ? await loadWorkspaceMemoryBootstrapFile(workspaceDir) : null;
+  return memory ? [...files, memory] : files;
 }
 
 export function clearBootstrapSnapshot(sessionKey: string): void {

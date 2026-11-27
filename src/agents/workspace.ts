@@ -458,9 +458,22 @@ export async function ensureAgentWorkspace(params?: {
   };
 }
 
+type WorkspaceBootstrapEntry = { name: WorkspaceBootstrapFileName; filePath: string };
+
+async function readBootstrapEntry(
+  workspaceDir: string,
+  entry: WorkspaceBootstrapEntry,
+): Promise<WorkspaceBootstrapFile> {
+  const { name, filePath } = entry;
+  const loaded = await readWorkspaceFileWithGuards({ workspaceDir, filePath });
+  return loaded.ok
+    ? { name, path: filePath, content: loaded.content, missing: false }
+    : { name, path: filePath, missing: true };
+}
+
 async function resolveMemoryBootstrapEntry(
   resolvedDir: string,
-): Promise<{ name: WorkspaceBootstrapFileName; filePath: string } | null> {
+): Promise<WorkspaceBootstrapEntry | null> {
   // Prefer MEMORY.md; fall back to memory.md only when absent.
   // Checking both and deduplicating via realpath is unreliable on case-insensitive
   // file systems mounted in Docker (e.g. macOS volumes), where both names pass
@@ -478,13 +491,21 @@ async function resolveMemoryBootstrapEntry(
   return null;
 }
 
-export async function loadWorkspaceBootstrapFiles(dir: string): Promise<WorkspaceBootstrapFile[]> {
+export async function loadWorkspaceMemoryBootstrapFile(
+  dir: string,
+): Promise<WorkspaceBootstrapFile | null> {
+  const resolvedDir = resolveUserPath(dir);
+  const entry = await resolveMemoryBootstrapEntry(resolvedDir);
+  return entry ? readBootstrapEntry(resolvedDir, entry) : null;
+}
+
+export async function loadWorkspaceBootstrapFiles(
+  dir: string,
+  options: { includeMemory?: boolean } = {},
+): Promise<WorkspaceBootstrapFile[]> {
   const resolvedDir = resolveUserPath(dir);
 
-  const entries: Array<{
-    name: WorkspaceBootstrapFileName;
-    filePath: string;
-  }> = [
+  const entries: WorkspaceBootstrapEntry[] = [
     {
       name: DEFAULT_AGENTS_FILENAME,
       filePath: path.join(resolvedDir, DEFAULT_AGENTS_FILENAME),
@@ -515,26 +536,14 @@ export async function loadWorkspaceBootstrapFiles(dir: string): Promise<Workspac
     },
   ];
 
-  const memoryEntry = await resolveMemoryBootstrapEntry(resolvedDir);
-  if (memoryEntry) {
-    entries.push(memoryEntry);
-  }
-
   const result: WorkspaceBootstrapFile[] = [];
   for (const entry of entries) {
-    const loaded = await readWorkspaceFileWithGuards({
-      filePath: entry.filePath,
-      workspaceDir: resolvedDir,
-    });
-    if (loaded.ok) {
-      result.push({
-        name: entry.name,
-        path: entry.filePath,
-        content: loaded.content,
-        missing: false,
-      });
-    } else {
-      result.push({ name: entry.name, path: entry.filePath, missing: true });
+    result.push(await readBootstrapEntry(resolvedDir, entry));
+  }
+  if (options.includeMemory !== false) {
+    const memory = await loadWorkspaceMemoryBootstrapFile(resolvedDir);
+    if (memory) {
+      result.push(memory);
     }
   }
   return result;
@@ -548,11 +557,15 @@ const MINIMAL_BOOTSTRAP_ALLOWLIST = new Set([
   DEFAULT_USER_FILENAME,
 ]);
 
+export function usesMinimalBootstrapFiles(sessionKey?: string): boolean {
+  return Boolean(sessionKey && (isSubagentSessionKey(sessionKey) || isCronSessionKey(sessionKey)));
+}
+
 export function filterBootstrapFilesForSession(
   files: WorkspaceBootstrapFile[],
   sessionKey?: string,
 ): WorkspaceBootstrapFile[] {
-  if (!sessionKey || (!isSubagentSessionKey(sessionKey) && !isCronSessionKey(sessionKey))) {
+  if (!usesMinimalBootstrapFiles(sessionKey)) {
     return files;
   }
   return files.filter((file) => MINIMAL_BOOTSTRAP_ALLOWLIST.has(file.name));

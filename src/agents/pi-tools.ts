@@ -20,6 +20,7 @@ import type { ModelAuthMode } from "./model-auth.js";
 import { createOpenClawTools } from "./openclaw-tools.js";
 import { wrapToolWithAbortSignal } from "./pi-tools.abort.js";
 import { wrapToolWithBeforeToolCallHook } from "./pi-tools.before-tool-call.js";
+import { protectMemoryIndexTools } from "./pi-tools.memory-index.js";
 import {
   isToolAllowedByPolicies,
   resolveEffectiveToolPolicy,
@@ -556,7 +557,11 @@ export function createOpenClawCodingTools(options?: {
           }
           return [tool];
         })
-      : tools;
+      : protectMemoryIndexTools(tools, {
+          root: sandboxRoot ?? workspaceRoot,
+          bridge: sandboxFsBridge,
+          modelContextWindowTokens: options?.modelContextWindowTokens,
+        });
   const toolsForMessageProvider = applyMessageProviderToolPolicy(
     toolsForMemoryFlush,
     options?.messageProvider,

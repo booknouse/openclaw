@@ -445,6 +445,7 @@ export const FIELD_LABELS: Record<string, string> = {
   "auth.cooldowns.billingMaxHours": "Billing Backoff Cap (hours)",
   "auth.cooldowns.failureWindowHours": "Failover Window (hours)",
   "agents.defaults.models": "Models",
+  "agents.defaults.models.*.memoryPromptMode": "Workspace Memory Prompt Placement",
   "agents.defaults.modelRouting": "Model Routing",
   "agents.defaults.modelRoutingClassifier": "Cost Task Classifier Model",
   "agents.list[].modelRouting": "Model Routing",
@@ -493,6 +494,7 @@ export const FIELD_LABELS: Record<string, string> = {
   "agents.defaults.compaction.models.secondary.maxConcurrent": "Secondary Model Concurrency",
   "agents.defaults.compaction.model": "Compaction Model Override",
   "agents.defaults.compaction.memoryFlush": "Compaction Memory Flush",
+  "agents.defaults.compaction.memoryFlush.background": "Background Compaction Memory Flush",
   "agents.defaults.compaction.memoryFlush.enabled": "Compaction Memory Flush Enabled",
   "agents.defaults.compaction.memoryFlush.softThresholdTokens":
     "Compaction Memory Flush Soft Threshold",

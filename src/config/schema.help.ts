@@ -783,6 +783,8 @@ export const FIELD_HELP: Record<string, string> = {
     'Include absolute timestamps in message envelopes ("on" or "off").',
   "agents.defaults.envelopeElapsed": 'Include elapsed time in message envelopes ("on" or "off").',
   "agents.defaults.models": "Configured model catalog (keys are full provider/model IDs).",
+  "agents.defaults.models.*.memoryPromptMode":
+    'Local gateway policy for this provider/model. "inline" (default) keeps workspace memory in its usual prompt position. "turn-tail" places eligible memory updates at the current turn on supported OpenAI Responses routes.',
   "agents.defaults.memorySearch":
     "Vector search over MEMORY.md and memory/*.md (per-agent overrides supported).",
   "agents.defaults.memorySearch.enabled":
