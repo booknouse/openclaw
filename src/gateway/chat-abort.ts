@@ -8,6 +8,8 @@ export type ChatAbortControllerEntry = {
   sessionKey: string;
   startedAtMs: number;
   expiresAtMs: number;
+  /** No session-wide foreground work belongs to this run yet. */
+  waitingForRun?: boolean;
   ownerConnId?: string;
   ownerDeviceId?: string;
 };
@@ -95,8 +97,10 @@ export function abortChatRunById(
   const partialText = bufferedText && bufferedText.trim() ? bufferedText : undefined;
   ops.chatAbortedRuns.set(runId, Date.now());
   active.controller.abort();
-  abortIdleMemoryFlush(sessionKey);
-  cancelBackgroundCompactionForKey(sessionKey);
+  if (!active.waitingForRun) {
+    abortIdleMemoryFlush(sessionKey);
+    cancelBackgroundCompactionForKey(sessionKey);
+  }
   ops.chatAbortControllers.delete(runId);
   ops.chatRunBuffers.delete(runId);
   ops.chatDeltaSentAt.delete(runId);

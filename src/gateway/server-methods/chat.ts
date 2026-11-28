@@ -6,6 +6,7 @@ import { cancelForegroundExecForSession } from "../../agents/bash-process-cancel
 import { getCompactionStatus } from "../../agents/compaction-status.js";
 import { resolveThinkingDefault } from "../../agents/model-selection.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
+import { isControlCommandMessage } from "../../auto-reply/command-detection.js";
 import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
 import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
 import type { MsgContext } from "../../auto-reply/templating.js";
@@ -14,6 +15,7 @@ import { createReplyPrefixOptions } from "../../channels/reply-prefix.js";
 import { resolveSessionFilePath } from "../../config/sessions.js";
 import { deferAgentRunErrors } from "../../infra/agent-events.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
+import { KeyedAsyncQueue } from "../../plugin-sdk/keyed-async-queue.js";
 import { normalizeInputProvenance, type InputProvenance } from "../../sessions/input-provenance.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
 import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
@@ -931,6 +933,8 @@ function broadcastChatError(params: {
   params.context.agentRunSeq.delete(params.runId);
 }
 
+const chatDispatchQueue = new KeyedAsyncQueue();
+
 export const chatHandlers: GatewayRequestHandlers = {
   "chat.history": async ({ params, respond, context }) => {
     if (!validateChatHistoryParams(params)) {
@@ -1131,7 +1135,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       return;
     }
 
-    if (requester.isAdmin) {
+    if (requester.isAdmin && !active.waitingForRun) {
       cancelForegroundExecForSession(rawSessionKey);
     }
 
@@ -1319,7 +1323,9 @@ export const chatHandlers: GatewayRequestHandlers = {
 
     try {
       const abortController = new AbortController();
-      context.chatAbortControllers.set(clientRunId, {
+      const controlCommand = isControlCommandMessage(parsedMessage, cfg);
+      const abortEntry: ChatAbortControllerEntry = {
+        waitingForRun: !controlCommand,
         controller: abortController,
         sessionId: entry?.sessionId ?? clientRunId,
         sessionKey: rawSessionKey,
@@ -1327,7 +1333,8 @@ export const chatHandlers: GatewayRequestHandlers = {
         expiresAtMs: resolveChatRunExpiresAtMs({ now, timeoutMs }),
         ownerConnId: normalizeOptionalText(client?.connId),
         ownerDeviceId: normalizeOptionalText(client?.connect?.device?.id),
-      });
+      };
+      context.chatAbortControllers.set(clientRunId, abortEntry);
       const ackPayload = {
         runId: clientRunId,
         status: "started" as const,
@@ -1424,36 +1431,49 @@ export const chatHandlers: GatewayRequestHandlers = {
       };
       const cacheAbort = () => cacheCompletion("aborted");
       abortController.signal.addEventListener("abort", cacheAbort, { once: true });
-      void dispatchInboundMessage({
-        ctx,
-        cfg,
-        dispatcher,
-        replyOptions: {
-          runId: clientRunId,
-          abortSignal: abortController.signal,
-          images: parsedImages.length > 0 ? parsedImages : undefined,
-          onAgentRunStart: (runId) => {
-            agentRunStarted = true;
-            const connId = typeof client?.connId === "string" ? client.connId : undefined;
-            const wantsToolEvents = hasGatewayClientCap(
-              client?.connect?.caps,
-              GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
-            );
-            if (connId && wantsToolEvents) {
-              context.registerToolEventRecipient(runId, connId);
-              // Register for any other active runs *in the same session* so
-              // late-joining clients (e.g. page refresh mid-response) receive
-              // in-progress tool events without leaking cross-session data.
-              for (const [activeRunId, active] of context.chatAbortControllers) {
-                if (activeRunId !== runId && active.sessionKey === p.sessionKey) {
-                  context.registerToolEventRecipient(activeRunId, connId);
+      const dispatch = () => {
+        abortController.signal.throwIfAborted();
+        return dispatchInboundMessage({
+          ctx,
+          cfg,
+          dispatcher,
+          replyOptions: {
+            runId: clientRunId,
+            abortSignal: abortController.signal,
+            images: parsedImages.length > 0 ? parsedImages : undefined,
+            onAgentRunStart: (runId) => {
+              abortEntry.waitingForRun = false;
+              agentRunStarted = true;
+              const connId = typeof client?.connId === "string" ? client.connId : undefined;
+              const wantsToolEvents = hasGatewayClientCap(
+                client?.connect?.caps,
+                GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
+              );
+              if (connId && wantsToolEvents) {
+                context.registerToolEventRecipient(runId, connId);
+                // Register for any other active runs *in the same session* so
+                // late-joining clients (e.g. page refresh mid-response) receive
+                // in-progress tool events without leaking cross-session data.
+                for (const [activeRunId, active] of context.chatAbortControllers) {
+                  if (
+                    activeRunId !== runId &&
+                    !active.waitingForRun &&
+                    active.sessionKey === p.sessionKey
+                  ) {
+                    context.registerToolEventRecipient(activeRunId, connId);
+                  }
                 }
               }
-            }
+            },
+            onModelSelected,
           },
-          onModelSelected,
-        },
-      })
+        });
+      };
+      // Keep each accepted request's dispatcher, abort signal and run ID until its own turn.
+      const dispatched = controlCommand
+        ? dispatch()
+        : chatDispatchQueue.enqueue(sessionKey, dispatch);
+      void dispatched
         .then(() => {
           if (abortController.signal.aborted) {
             return;

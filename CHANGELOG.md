@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.24
+
+### Fixes
+
+- Gateway/chat: keep overlapping chat requests in order with their original run IDs, so tool calls, cancellation and final replies belong to the correct request.
+
 ## 2026.3.13-cortex.23
 
 ### Changes

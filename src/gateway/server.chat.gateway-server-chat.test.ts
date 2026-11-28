@@ -2,8 +2,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, test, vi } from "vitest";
-import { WebSocket } from "ws";
+import { type RawData, WebSocket } from "ws";
 import { emitAgentEvent, registerAgentRunContext } from "../infra/agent-events.js";
+import { rawDataToString } from "../infra/ws.js";
 import { extractFirstTextBlock } from "../shared/chat-message-content.js";
 import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
 import {
@@ -200,6 +201,70 @@ describe("gateway server chat", () => {
       releaseBlockedReply?.();
     };
   };
+
+  test("keeps queued chat runs independent and lets other sessions finish", async () => {
+    const started: string[] = [];
+    const finals: Array<[string, string | undefined]> = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const recordFinal = (data: RawData) => {
+      const event = JSON.parse(rawDataToString(data));
+      if (event.event === "chat" && event.payload.state === "final") {
+        finals.push([event.payload.runId, extractFirstTextBlock(event.payload.message)]);
+      }
+    };
+    const send = (id: string, key = "main") =>
+      rpcReq(ws, "chat.send", { sessionKey: key, message: "reply to " + id, idempotencyKey: id });
+    const first = "queue-first";
+    const second = "queue-second";
+    const other = "queue-other";
+    const skipped = "queue-aborted";
+    const status = "queue-status";
+    await getReplyFromConfig.withImplementation(
+      async (_ctx, opts) => {
+        const id = opts!.runId!;
+        started.push(id);
+        if (id === first) {
+          await gate;
+        }
+        return { text: id };
+      },
+      async () => {
+        ws.on("message", recordFinal);
+        try {
+          expect((await send(first)).ok).toBe(true);
+          await waitFor(() => started.includes(first));
+          expect((await send(second, "agent:main:main")).ok).toBe(true);
+          expect((await send(second, "agent:main:main")).payload?.status).toBe("in_flight");
+          expect((await send(skipped)).ok).toBe(true);
+          expect((await abortChatRun(skipped)).payload?.aborted).toBe(true);
+          await sendChatAndExpectStarted(status, "/status");
+          await waitForAgentRunOk(status);
+          expect((await send(other, "agent:main:other-session")).ok).toBe(true);
+          await waitForAgentRunOk(other);
+          expect(started).toEqual([first, status, other]);
+          expect(finals).toEqual([
+            [status, status],
+            [other, other],
+          ]);
+          releaseFirst();
+          await waitForAgentRunOk(second);
+          expect(started).toEqual([first, status, other, second]);
+          expect(finals).toEqual([
+            [status, status],
+            [other, other],
+            [first, first],
+            [second, second],
+          ]);
+        } finally {
+          releaseFirst();
+          ws.off("message", recordFinal);
+        }
+      },
+    );
+  });
 
   test("sanitizes inbound chat.send message text and rejects null bytes", async () => {
     const nullByteRes = await rpcReq(ws, "chat.send", {

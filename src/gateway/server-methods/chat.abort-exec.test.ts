@@ -55,6 +55,27 @@ describe("chat.abort after the model run has ended", () => {
     expect(cancelForegroundExecForSession).toHaveBeenCalledWith("main");
   });
 
+  it("aborts a queued run without cancelling the current run's foreground exec", async () => {
+    const active = createActiveRun("main");
+    const queued = { ...createActiveRun("main"), waitingForRun: true };
+    const context = createChatAbortContext({
+      chatAbortControllers: new Map([
+        ["active", active],
+        ["queued", queued],
+      ]),
+    });
+    const respond = await invokeChatAbortHandler({
+      handler: chatHandlers["chat.abort"],
+      context,
+      request: { sessionKey: "main", runId: "queued" },
+      client: { connect: { scopes: ["operator.admin"] } },
+    });
+    expect(respond.mock.calls.at(-1)?.[1]).toMatchObject({ aborted: true, runIds: ["queued"] });
+    expect(queued.controller.signal.aborted).toBe(true);
+    expect(active.controller.signal.aborted).toBe(false);
+    expect(cancelForegroundExecForSession).not.toHaveBeenCalled();
+  });
+
   it("keeps an explicit expired run ID from cancelling other session work", async () => {
     const respond = await invokeChatAbortHandler({
       handler: chatHandlers["chat.abort"],

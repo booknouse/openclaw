@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { isEmbeddedPiRunActive, isEmbeddedPiRunStreaming } from "../../agents/pi-embedded.js";
 import { runPreparedReply } from "./get-reply-run.js";
 
 vi.mock("../../agents/auth-profiles/session-override.js", () => ({
@@ -159,6 +160,28 @@ function baseParams(
 describe("runPreparedReply media-only handling", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("preserves a caller-owned run when another channel is already streaming in the session", async () => {
+    vi.mocked(isEmbeddedPiRunActive).mockReturnValue(true);
+    vi.mocked(isEmbeddedPiRunStreaming).mockReturnValue(true);
+    try {
+      const params = baseParams({ opts: { runId: "caller-run" } });
+      await runPreparedReply(params);
+      expect(vi.mocked(runReplyAgent).mock.lastCall?.[0]).toMatchObject({
+        isActive: false,
+        isStreaming: false,
+        opts: { runId: "caller-run" },
+      });
+      await runPreparedReply({ ...params, opts: undefined });
+      expect(vi.mocked(runReplyAgent).mock.lastCall?.[0]).toMatchObject({
+        isActive: true,
+        isStreaming: true,
+      });
+    } finally {
+      vi.mocked(isEmbeddedPiRunActive).mockReturnValue(false);
+      vi.mocked(isEmbeddedPiRunStreaming).mockReturnValue(false);
+    }
   });
 
   it("allows media-only prompts and preserves thread context in queued followups", async () => {

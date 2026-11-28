@@ -451,8 +451,11 @@ export async function runPreparedReply(
     logVerbose(`Interrupting ${sessionLaneKey} (cleared ${cleared}, aborted=${aborted})`);
   }
   const queueKey = sessionKey ?? sessionIdFinal;
-  const isActive = isEmbeddedPiRunActive(sessionIdFinal);
-  const isStreaming = isEmbeddedPiRunStreaming(sessionIdFinal);
+  // A caller-owned run must retain its dispatcher and runId even if another channel is
+  // using this session. The embedded session lane already serializes model execution.
+  const allowFollowupQueue = !opts?.runId;
+  const isActive = allowFollowupQueue && isEmbeddedPiRunActive(sessionIdFinal);
+  const isStreaming = allowFollowupQueue && isEmbeddedPiRunStreaming(sessionIdFinal);
   const shouldSteer = resolvedQueue.mode === "steer" || resolvedQueue.mode === "steer-backlog";
   const shouldFollowup =
     resolvedQueue.mode === "followup" ||
