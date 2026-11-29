@@ -1,4 +1,14 @@
-export type ThinkLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "adaptive";
+import type { OpenClawConfig } from "../config/config.js";
+
+export type ThinkLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "adaptive";
 export type VerboseLevel = "off" | "on" | "full";
 export type NoticeLevel = "off" | "on" | "full";
 export type ElevatedLevel = "off" | "on" | "ask" | "full";
@@ -64,7 +74,10 @@ export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined
   if (collapsed === "xhigh" || collapsed === "extrahigh") {
     return "xhigh";
   }
-  if (["off"].includes(key)) {
+  if (key === "max" || key === "maximum") {
+    return "max";
+  }
+  if (key === "off" || key === "none") {
     return "off";
   }
   if (["on", "enable", "enabled"].includes(key)) {
@@ -79,9 +92,7 @@ export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined
   if (["mid", "med", "medium", "thinkharder", "think-harder", "harder"].includes(key)) {
     return "medium";
   }
-  if (
-    ["high", "ultra", "ultrathink", "think-hard", "thinkhardest", "highest", "max"].includes(key)
-  ) {
+  if (["high", "ultra", "ultrathink", "think-hard", "thinkhardest", "highest"].includes(key)) {
     return "high";
   }
   if (["think"].includes(key)) {
@@ -90,7 +101,45 @@ export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined
   return undefined;
 }
 
-export function supportsXHighThinking(provider?: string | null, model?: string | null): boolean {
+/** Explicit custom endpoint capabilities take precedence over the bundled SDK catalog. */
+export function resolveConfiguredReasoningEfforts(
+  provider: string | null | undefined,
+  model: string | null | undefined,
+  cfg?: OpenClawConfig,
+): string[] | undefined {
+  const providerConfig = cfg?.models?.providers?.[provider?.trim() ?? ""];
+  const entry = providerConfig?.models?.find((item) => item.id === model?.trim());
+  const api = entry?.api ?? providerConfig?.api;
+  if (!entry || (api !== "openai-responses" && api !== "openai-completions")) {
+    return undefined;
+  }
+  if (entry.compat?.supportedReasoningEfforts === undefined) {
+    return undefined;
+  }
+  if (!entry.reasoning || entry.compat?.supportsReasoningEffort === false) {
+    return [];
+  }
+  return entry.compat?.supportedReasoningEfforts;
+}
+
+export function supportsThinkingLevel(
+  provider: string | null | undefined,
+  model: string | null | undefined,
+  level: ThinkLevel,
+  cfg?: OpenClawConfig,
+): boolean {
+  return listThinkingLevels(provider, model, cfg).includes(level);
+}
+
+export function supportsXHighThinking(
+  provider?: string | null,
+  model?: string | null,
+  cfg?: OpenClawConfig,
+): boolean {
+  const declared = resolveConfiguredReasoningEfforts(provider, model, cfg);
+  if (declared !== undefined) {
+    return declared.includes("xhigh");
+  }
   const modelKey = model?.trim().toLowerCase();
   if (!modelKey) {
     return false;
@@ -102,7 +151,20 @@ export function supportsXHighThinking(provider?: string | null, model?: string |
   return XHIGH_MODEL_IDS.has(modelKey);
 }
 
-export function listThinkingLevels(provider?: string | null, model?: string | null): ThinkLevel[] {
+export function listThinkingLevels(
+  provider?: string | null,
+  model?: string | null,
+  cfg?: OpenClawConfig,
+): ThinkLevel[] {
+  const declared = resolveConfiguredReasoningEfforts(provider, model, cfg);
+  if (declared !== undefined) {
+    if (declared.length === 0) {
+      return ["off"];
+    }
+    return (["off", "minimal", "low", "medium", "high", "xhigh", "max"] as ThinkLevel[]).filter(
+      (level) => declared.includes(level === "off" ? "none" : level),
+    );
+  }
   const levels: ThinkLevel[] = ["off", "minimal", "low", "medium", "high"];
   if (supportsXHighThinking(provider, model)) {
     levels.push("xhigh");
@@ -111,19 +173,24 @@ export function listThinkingLevels(provider?: string | null, model?: string | nu
   return levels;
 }
 
-export function listThinkingLevelLabels(provider?: string | null, model?: string | null): string[] {
+export function listThinkingLevelLabels(
+  provider?: string | null,
+  model?: string | null,
+  cfg?: OpenClawConfig,
+): string[] {
   if (isBinaryThinkingProvider(provider)) {
     return ["off", "on"];
   }
-  return listThinkingLevels(provider, model);
+  return listThinkingLevels(provider, model, cfg);
 }
 
 export function formatThinkingLevels(
   provider?: string | null,
   model?: string | null,
   separator = ", ",
+  cfg?: OpenClawConfig,
 ): string {
-  return listThinkingLevelLabels(provider, model).join(separator);
+  return listThinkingLevelLabels(provider, model, cfg).join(separator);
 }
 
 export function formatXHighModelHint(): string {

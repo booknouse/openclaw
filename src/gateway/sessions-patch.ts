@@ -15,7 +15,8 @@ import {
   normalizeReasoningLevel,
   normalizeThinkLevel,
   normalizeUsageDisplay,
-  supportsXHighThinking,
+  supportsThinkingLevel,
+  resolveConfiguredReasoningEfforts,
 } from "../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../config/config.js";
 import type { SessionCronPolicy, SessionEntry } from "../config/sessions.js";
@@ -294,7 +295,7 @@ export async function applySessionsPatchToStore(params: {
         const hintProvider = existing?.providerOverride?.trim() || resolvedDefault.provider;
         const hintModel = existing?.modelOverride?.trim() || resolvedDefault.model;
         return invalid(
-          `invalid thinkingLevel (use ${formatThinkingLevels(hintProvider, hintModel, "|")})`,
+          `invalid thinkingLevel (use ${formatThinkingLevels(hintProvider, hintModel, "|", cfg)})`,
         );
       }
       next.thinkingLevel = normalized;
@@ -468,12 +469,31 @@ export async function applySessionsPatchToStore(params: {
     }
   }
 
-  if (next.thinkingLevel === "xhigh") {
+  const explicitLevel =
+    "thinkingLevel" in patch ? normalizeThinkLevel(next.thinkingLevel) : undefined;
+  if (explicitLevel) {
+    const provider = next.providerOverride ?? resolvedDefault.provider;
+    const model = next.modelOverride ?? resolvedDefault.model;
+    if (
+      resolveConfiguredReasoningEfforts(provider, model, cfg) !== undefined &&
+      !supportsThinkingLevel(provider, model, explicitLevel, cfg)
+    ) {
+      return invalid(
+        `thinkingLevel "${explicitLevel}" is not supported for ${provider}/${model} (use ${formatThinkingLevels(provider, model, "|", cfg)})`,
+      );
+    }
+  }
+
+  if (next.thinkingLevel === "xhigh" || next.thinkingLevel === "max") {
     const effectiveProvider = next.providerOverride ?? resolvedDefault.provider;
     const effectiveModel = next.modelOverride ?? resolvedDefault.model;
-    if (!supportsXHighThinking(effectiveProvider, effectiveModel)) {
+    if (!supportsThinkingLevel(effectiveProvider, effectiveModel, next.thinkingLevel, cfg)) {
       if ("thinkingLevel" in patch) {
-        return invalid(`thinkingLevel "xhigh" is only supported for ${formatXHighModelHint()}`);
+        return invalid(
+          next.thinkingLevel === "xhigh"
+            ? `thinkingLevel "xhigh" is only supported for ${formatXHighModelHint()} or explicitly configured model capabilities`
+            : `thinkingLevel "max" is not supported for ${effectiveProvider}/${effectiveModel}`,
+        );
       }
       next.thinkingLevel = "high";
     }

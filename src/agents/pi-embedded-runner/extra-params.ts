@@ -1,7 +1,7 @@
 import type { StreamFn } from "@mariozechner/pi-agent-core";
 import type { SimpleStreamOptions } from "@mariozechner/pi-ai";
 import { streamSimple } from "@mariozechner/pi-ai";
-import type { ThinkLevel } from "../../auto-reply/thinking.js";
+import { resolveConfiguredReasoningEfforts, type ThinkLevel } from "../../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import {
   createAnthropicBetaHeadersWrapper,
@@ -36,6 +36,7 @@ import {
   createOpenRouterWrapper,
   isProxyReasoningUnsupported,
 } from "./proxy-stream-wrappers.js";
+import { streamWithPayloadPatch } from "./stream-payload-utils.js";
 
 /**
  * Resolve provider-specific extra params from model config.
@@ -150,6 +151,40 @@ function createStreamFnWithExtraParams(
   };
 
   return wrappedStreamFn;
+}
+
+export function createDeclaredReasoningEffortWrapper(
+  underlying: StreamFn,
+  cfg: OpenClawConfig | undefined,
+  provider: string,
+  modelId: string,
+  thinkingLevel: ThinkLevel | undefined,
+): StreamFn {
+  const declared = resolveConfiguredReasoningEfforts(provider, modelId, cfg);
+  if (!declared?.length || !thinkingLevel) {
+    return underlying;
+  }
+  const effort = thinkingLevel === "off" ? "none" : thinkingLevel;
+  return (model, context, options) => {
+    // A wrapper is scoped to this resolved model, never to an unrelated fallback.
+    if (model.provider !== provider || model.id !== modelId) {
+      return underlying(model, context, options);
+    }
+    if (!declared.includes(effort)) {
+      throw new Error(`Reasoning effort "${effort}" is not supported for ${provider}/${modelId}`);
+    }
+    return streamWithPayloadPatch(underlying, model, context, options, (payload) => {
+      if (model.api === "openai-responses") {
+        const reasoning =
+          payload.reasoning && typeof payload.reasoning === "object"
+            ? (payload.reasoning as Record<string, unknown>)
+            : {};
+        payload.reasoning = { ...reasoning, effort };
+      } else if (model.api === "openai-completions") {
+        payload.reasoning_effort = effort;
+      }
+    });
+  };
 }
 
 function isGemini31Model(modelId: string): boolean {
@@ -482,4 +517,11 @@ export function applyExtraParamsToAgent(
       log.warn(`ignoring invalid parallel_tool_calls param: ${summary}`);
     }
   }
+  agent.streamFn = createDeclaredReasoningEffortWrapper(
+    agent.streamFn ?? streamSimple,
+    cfg,
+    provider,
+    modelId,
+    thinkingLevel,
+  );
 }

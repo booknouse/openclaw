@@ -11,7 +11,7 @@ import type { ExecAsk, ExecHost, ExecSecurity } from "../../infra/exec-approvals
 import { enqueueSystemEvent } from "../../infra/system-events.js";
 import { applyVerboseOverride } from "../../sessions/level-overrides.js";
 import { applyModelOverrideToSessionEntry } from "../../sessions/model-overrides.js";
-import { formatThinkingLevels, formatXHighModelHint, supportsXHighThinking } from "../thinking.js";
+import { formatThinkingLevels, formatXHighModelHint, supportsThinkingLevel } from "../thinking.js";
 import type { ReplyPayload } from "../types.js";
 import {
   maybeHandleModelDirectiveInfo,
@@ -150,12 +150,12 @@ export async function handleDirectiveOnly(
       return {
         text: withOptions(
           `Current thinking level: ${level}.`,
-          formatThinkingLevels(resolvedProvider, resolvedModel),
+          formatThinkingLevels(resolvedProvider, resolvedModel, ", ", params.cfg),
         ),
       };
     }
     return {
-      text: `Unrecognized thinking level "${directives.rawThinkLevel}". Valid levels: ${formatThinkingLevels(resolvedProvider, resolvedModel)}.`,
+      text: `Unrecognized thinking level "${directives.rawThinkLevel}". Valid levels: ${formatThinkingLevels(resolvedProvider, resolvedModel, ", ", params.cfg)}.`,
     };
   }
   if (directives.hasVerboseDirective && !directives.verboseLevel) {
@@ -282,11 +282,14 @@ export async function handleDirectiveOnly(
 
   if (
     directives.hasThinkDirective &&
-    directives.thinkLevel === "xhigh" &&
-    !supportsXHighThinking(resolvedProvider, resolvedModel)
+    (directives.thinkLevel === "xhigh" || directives.thinkLevel === "max") &&
+    !supportsThinkingLevel(resolvedProvider, resolvedModel, directives.thinkLevel, params.cfg)
   ) {
     return {
-      text: `Thinking level "xhigh" is only supported for ${formatXHighModelHint()}.`,
+      text:
+        directives.thinkLevel === "xhigh"
+          ? `Thinking level "xhigh" is only supported for ${formatXHighModelHint()}.`
+          : `Thinking level "max" is not supported for ${resolvedProvider}/${resolvedModel}.`,
     };
   }
 
@@ -295,8 +298,8 @@ export async function handleDirectiveOnly(
     : ((sessionEntry?.thinkingLevel as ThinkLevel | undefined) ?? currentThinkLevel);
   const shouldDowngradeXHigh =
     !directives.hasThinkDirective &&
-    nextThinkLevel === "xhigh" &&
-    !supportsXHighThinking(resolvedProvider, resolvedModel);
+    (nextThinkLevel === "xhigh" || nextThinkLevel === "max") &&
+    !supportsThinkingLevel(resolvedProvider, resolvedModel, nextThinkLevel, params.cfg);
 
   const prevElevatedLevel =
     currentElevatedLevel ??

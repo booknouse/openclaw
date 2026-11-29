@@ -10,7 +10,7 @@ title: "Thinking Levels"
 ## What it does
 
 - Inline directive in any inbound body: `/t <level>`, `/think:<level>`, or `/thinking <level>`.
-- Levels (aliases): `off | minimal | low | medium | high | xhigh | adaptive`
+- Levels (aliases): `off | minimal | low | medium | high | xhigh | max | adaptive`
   - minimal → “think”
   - low → “think hard”
   - medium → “think harder”
@@ -18,11 +18,40 @@ title: "Thinking Levels"
   - xhigh → “ultrathink+” (GPT-5.2 + Codex models only)
   - adaptive → provider-managed adaptive reasoning budget (supported for Anthropic Claude 4.6 model family)
   - `x-high`, `x_high`, `extra-high`, `extra high`, and `extra_high` map to `xhigh`.
-  - `highest`, `max` map to `high`.
+  - `none` maps to `off`; `maximum` maps to `max`; `highest` maps to `high`.
+  - `max` is a distinct effort and requires an explicit custom endpoint capability declaration.
 - Provider notes:
   - Anthropic Claude 4.6 models default to `adaptive` when no explicit thinking level is set.
   - Z.AI (`zai/*`) only supports binary thinking (`on`/`off`). Any non-`off` level is treated as `on` (mapped to `low`).
   - Moonshot (`moonshot/*`) maps `/think off` to `thinking: { type: "disabled" }` and any non-`off` level to `thinking: { type: "enabled" }`. When thinking is enabled, Moonshot only accepts `tool_choice` `auto|none`; OpenClaw normalizes incompatible values to `auto`.
+
+## Custom OpenAI-compatible reasoning efforts
+
+For custom `openai-responses` or `openai-completions` models, declare the exact
+efforts accepted by the endpoint in the model's `compat.supportedReasoningEfforts`.
+For example, merge these fields into a model that supports all six efforts:
+
+```json5
+{
+  id: "gpt-6.1-terra",
+  reasoning: true,
+  compat: {
+    supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+  },
+}
+```
+
+This list drives session validation and the `thinkingLevels` field returned by
+`models.list`. Clients should use that field instead of maintaining model-name
+allowlists. The session representation of `none` is `off`. The request wrapper
+sends explicit `reasoning.effort: "none"` for Responses, or `reasoning_effort:
+"none"` for Completions. Declared `xhigh` and `max` are preserved after the bundled
+SDK constructs the request; they are not reduced to `high`.
+
+Only declare efforts actually supported by the upstream model and route. An
+unsupported explicit session choice is rejected. `reasoning: false` and
+`compat.supportsReasoningEffort: false` disable the declaration. Endpoints without
+a declaration retain their existing behavior and do not advertise this new field.
 
 ## Resolution order
 

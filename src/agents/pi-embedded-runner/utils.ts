@@ -10,6 +10,10 @@ export function mapThinkingLevel(level?: ThinkLevel): ThinkingLevel {
   // provider then translates this to `thinking.type: "adaptive"` with
   // `output_config.effort: "medium"` for models that support it (Opus 4.6,
   // Sonnet 4.6).
+  // PI 0.58 has no max enum. The declared-effort payload wrapper preserves max upstream.
+  if (level === "max") {
+    return "high";
+  }
   if (level === "adaptive") {
     return "medium";
   }

@@ -25,10 +25,9 @@ import { buildInboundMediaNote } from "../media-note.js";
 import type { MsgContext, TemplateContext } from "../templating.js";
 import {
   type ElevatedLevel,
-  formatXHighModelHint,
   normalizeThinkLevel,
   type ReasoningLevel,
-  supportsXHighThinking,
+  supportsThinkingLevel,
   type ThinkLevel,
   type VerboseLevel,
 } from "../thinking.js";
@@ -339,7 +338,7 @@ export async function runPreparedReply(
   if (!resolvedThinkLevel && prefixedBodyBase) {
     const parts = prefixedBodyBase.split(/\s+/);
     const maybeLevel = normalizeThinkLevel(parts[0]);
-    if (maybeLevel && (maybeLevel !== "xhigh" || supportsXHighThinking(provider, model))) {
+    if (maybeLevel && supportsThinkingLevel(provider, model, maybeLevel, cfg)) {
       resolvedThinkLevel = maybeLevel;
       prefixedBodyBase = parts.slice(1).join(" ").trim();
     }
@@ -390,16 +389,24 @@ export async function runPreparedReply(
   if (!resolvedThinkLevel) {
     resolvedThinkLevel = await modelState.resolveDefaultThinkingLevel();
   }
-  if (resolvedThinkLevel === "xhigh" && !supportsXHighThinking(provider, model)) {
+  if (
+    (resolvedThinkLevel === "xhigh" || resolvedThinkLevel === "max") &&
+    !supportsThinkingLevel(provider, model, resolvedThinkLevel, cfg)
+  ) {
     const explicitThink = directives.hasThinkDirective && directives.thinkLevel !== undefined;
     if (explicitThink) {
       typing.cleanup();
       return {
-        text: `Thinking level "xhigh" is only supported for ${formatXHighModelHint()}. Use /think high or switch to one of those models.`,
+        text: `Thinking level "${resolvedThinkLevel}" is not supported for ${provider}/${model}. Use /think high or a model with declared support.`,
       };
     }
     resolvedThinkLevel = "high";
-    if (sessionEntry && sessionStore && sessionKey && sessionEntry.thinkingLevel === "xhigh") {
+    if (
+      sessionEntry &&
+      sessionStore &&
+      sessionKey &&
+      (sessionEntry.thinkingLevel === "xhigh" || sessionEntry.thinkingLevel === "max")
+    ) {
       sessionEntry.thinkingLevel = "high";
       sessionEntry.updatedAt = Date.now();
       sessionStore[sessionKey] = sessionEntry;

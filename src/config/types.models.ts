@@ -17,6 +17,10 @@ export type ModelCompatConfig = {
   supportsStore?: boolean;
   supportsDeveloperRole?: boolean;
   supportsReasoningEffort?: boolean;
+  /** Accepted OpenAI-compatible effort values; none is exposed as thinking=off. */
+  supportedReasoningEfforts?: Array<
+    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+  >;
   supportsUsageInStreaming?: boolean;
   supportsTools?: boolean;
   supportsStrictMode?: boolean;

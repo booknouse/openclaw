@@ -446,3 +446,48 @@ describe("gateway sessions patch", () => {
     expect(entry.modelOverride).toBe("hf:moonshotai/Kimi-K2.5");
   });
 });
+
+describe("declared OpenAI-compatible thinking levels", () => {
+  const cfg = {
+    agents: { defaults: { model: { primary: "ddww/gpt-6.1-terra" } } },
+    models: {
+      providers: {
+        ddww: {
+          api: "openai-responses",
+          baseUrl: "http://127.0.0.1:1/v1",
+          models: [
+            {
+              id: "gpt-6.1-terra",
+              name: "Terra",
+              reasoning: true,
+              input: ["text"],
+              contextWindow: 128000,
+              maxTokens: 1000,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              compat: {
+                supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+              },
+            },
+          ],
+        },
+      },
+    },
+  } as OpenClawConfig;
+
+  test.each(["none", "off", "xhigh", "max"])(
+    "persists %s without reducing effort",
+    async (level) => {
+      const entry = expectPatchOk(
+        await runPatch({ cfg, patch: { key: MAIN_SESSION_KEY, thinkingLevel: level } }),
+      );
+      expect(entry.thinkingLevel).toBe(level === "none" ? "off" : level);
+    },
+  );
+
+  test("does not allow max on a model without declared support", async () => {
+    expectPatchError(
+      await runPatch({ patch: { key: MAIN_SESSION_KEY, thinkingLevel: "max" } }),
+      'thinkingLevel "max" is not supported',
+    );
+  });
+});

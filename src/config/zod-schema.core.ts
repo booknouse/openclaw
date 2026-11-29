@@ -185,6 +185,10 @@ export const ModelCompatSchema = z
     supportsStore: z.boolean().optional(),
     supportsDeveloperRole: z.boolean().optional(),
     supportsReasoningEffort: z.boolean().optional(),
+    supportedReasoningEfforts: z
+      .array(z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]))
+      .min(1)
+      .optional(),
     supportsUsageInStreaming: z.boolean().optional(),
     supportsTools: z.boolean().optional(),
     supportsStrictMode: z.boolean().optional(),

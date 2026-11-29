@@ -36,7 +36,7 @@ import { ensureAgentWorkspace } from "../../agents/workspace.js";
 import {
   normalizeThinkLevel,
   normalizeVerboseLevel,
-  supportsXHighThinking,
+  supportsThinkingLevel,
 } from "../../auto-reply/thinking.js";
 import type { CliDeps } from "../../cli/outbound-send-deps.js";
 import type { OpenClawConfig } from "../../config/config.js";
@@ -418,9 +418,12 @@ export async function runCronIsolatedAgentTurn(params: {
       catalog: await loadCatalog(),
     });
   }
-  if (thinkLevel === "xhigh" && !supportsXHighThinking(provider, model)) {
+  if (
+    (thinkLevel === "xhigh" || thinkLevel === "max") &&
+    !supportsThinkingLevel(provider, model, thinkLevel, cfgWithAgentDefaults)
+  ) {
     logWarn(
-      `[cron:${params.job.id}] Thinking level "xhigh" is not supported for ${provider}/${model}; downgrading to "high".`,
+      `[cron:${params.job.id}] Thinking level "${thinkLevel}" is not supported for ${provider}/${model}; downgrading to "high".`,
     );
     thinkLevel = "high";
   }

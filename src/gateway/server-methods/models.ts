@@ -1,5 +1,9 @@
 import { DEFAULT_PROVIDER } from "../../agents/defaults.js";
 import { buildAllowedModelSet } from "../../agents/model-selection.js";
+import {
+  listThinkingLevels,
+  resolveConfiguredReasoningEfforts,
+} from "../../auto-reply/thinking.js";
 import { loadConfig } from "../../config/config.js";
 import {
   ErrorCodes,
@@ -31,7 +35,18 @@ export const modelsHandlers: GatewayRequestHandlers = {
         defaultProvider: DEFAULT_PROVIDER,
       });
       const models = allowedCatalog.length > 0 ? allowedCatalog : catalog;
-      respond(true, { models }, undefined);
+      respond(
+        true,
+        {
+          models: models.map((model) => ({
+            ...model,
+            ...(resolveConfiguredReasoningEfforts(model.provider, model.id, cfg) !== undefined
+              ? { thinkingLevels: listThinkingLevels(model.provider, model.id, cfg) }
+              : {}),
+          })),
+        },
+        undefined,
+      );
     } catch (err) {
       respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, String(err)));
     }
