@@ -1,6 +1,6 @@
 {
   "name": "openclaw",
-  "version": "2026.3.13-cortex.24",
+  "version": "2026.3.13-cortex.25",
   "description": "Multi-channel AI gateway with extensible messaging integrations",
   "keywords": [],
   "homepage": "https://github.com/openclaw/openclaw#readme",
@@ -475,6 +475,7 @@
     }
   },
   "patchedDependencies": {
-    "@mariozechner/pi-ai@0.58.0": "patches/@mariozechner__pi-ai@0.58.0.patch"
+    "@mariozechner/pi-ai@0.58.0": "patches/@mariozechner__pi-ai@0.58.0.patch",
+    "@mariozechner/pi-coding-agent@0.58.0": "patches/@mariozechner__pi-coding-agent@0.58.0.patch"
   }
 }

@@ -1,0 +1,19 @@
+diff --git a/dist/core/agent-session.js b/dist/core/agent-session.js
+--- a/dist/core/agent-session.js
++++ b/dist/core/agent-session.js
+@@ -288,7 +288,6 @@
+                         attempt: this._retryAttempt,
+                     });
+                     this._retryAttempt = 0;
+-                    this._resolveRetry();
+                 }
+             }
+         }
+@@ -302,6 +301,7 @@
+                 if (didRetry)
+                     return; // Retry was initiated, don't proceed to compaction
+             }
++            this._resolveRetry();
+             await this._checkCompaction(msg);
+         }
+     }

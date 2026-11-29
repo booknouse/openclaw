@@ -18,3 +18,4 @@ onlyBuiltDependencies:
 
 patchedDependencies:
   "@mariozechner/pi-ai@0.58.0": patches/@mariozechner__pi-ai@0.58.0.patch
+  "@mariozechner/pi-coding-agent@0.58.0": patches/@mariozechner__pi-coding-agent@0.58.0.patch

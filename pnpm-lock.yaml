@@ -25,6 +25,9 @@ patchedDependencies:
   '@mariozechner/pi-ai@0.58.0':
     hash: 00f92f4d71fac732e1240c4e8ecc7761e2268695e2e1978348d91286e8d80c2c
     path: patches/@mariozechner__pi-ai@0.58.0.patch
+  '@mariozechner/pi-coding-agent@0.58.0':
+    hash: 06b71ba5f075e93053f97e93d9e41ffc8b8bdb97e7b997f1c66bd2b598017bb0
+    path: patches/@mariozechner__pi-coding-agent@0.58.0.patch
 
 importers:
 
@@ -71,7 +74,7 @@ importers:
         version: 0.58.0(patch_hash=00f92f4d71fac732e1240c4e8ecc7761e2268695e2e1978348d91286e8d80c2c)(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)
       '@mariozechner/pi-coding-agent':
         specifier: 0.58.0
-        version: 0.58.0(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)
+        version: 0.58.0(patch_hash=06b71ba5f075e93053f97e93d9e41ffc8b8bdb97e7b997f1c66bd2b598017bb0)(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)
       '@mariozechner/pi-tui':
         specifier: 0.58.0
         version: 0.58.0
@@ -8531,7 +8534,7 @@ snapshots:
       - ws
       - zod
 
-  '@mariozechner/pi-coding-agent@0.58.0(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)':
+  '@mariozechner/pi-coding-agent@0.58.0(patch_hash=06b71ba5f075e93053f97e93d9e41ffc8b8bdb97e7b997f1c66bd2b598017bb0)(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)':
     dependencies:
       '@mariozechner/jiti': 2.6.5
       '@mariozechner/pi-agent-core': 0.58.0(@modelcontextprotocol/sdk@1.27.1(zod@4.3.6))(ws@8.19.0)(zod@4.3.6)

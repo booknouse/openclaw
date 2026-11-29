@@ -2,6 +2,17 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.25
+
+### Fixes
+
+- Agents/retries: wait for the full tool-using turn after a model retry so successful tool results and subagent handoffs reach the original chat. Backports [Pi #2440](https://github.com/earendil-works/pi/pull/2440).
+- Agents/thinking: honor the reasoning effort levels declared by custom OpenAI-compatible models when validating a session and sending a request.
+
+### Upgrade notes
+
+- Install the updated runtime dependencies from this checkout with `pnpm install --frozen-lockfile` so the Pi retry fix is applied.
+
 ## 2026.3.13-cortex.24
 
 ### Fixes
