@@ -2246,17 +2246,31 @@ export async function runEmbeddedAttempt(
         err.name = "AbortError";
         return err;
       };
+      let sessionAbortSettled: Promise<void> | undefined;
       const abortRun = (isTimeout = false, reason?: unknown) => {
         aborted = true;
         if (isTimeout) {
           timedOut = true;
+        }
+        if (!sessionAbortSettled) {
+          try {
+            sessionAbortSettled = Promise.resolve(activeSession.abort()).catch((err) => {
+              log.warn(
+                `embedded run abort cleanup failed: runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+              );
+            });
+          } catch (err) {
+            log.warn(
+              `embedded run abort cleanup failed: runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+            );
+            sessionAbortSettled = Promise.resolve();
+          }
         }
         if (isTimeout) {
           runAbortController.abort(reason ?? makeTimeoutAbortReason());
         } else {
           runAbortController.abort(reason);
         }
-        void activeSession.abort();
       };
       const abortable = <T>(promise: Promise<T>): Promise<T> => {
         const signal = runAbortController.signal;
@@ -2356,6 +2370,7 @@ export async function runEmbeddedAttempt(
         onAssistantMessageStart: params.onAssistantMessageStart,
         onAgentEvent: params.onAgentEvent,
         deferModelFallbackErrors: params.modelRoutingFallback,
+        isRunAborted: () => aborted && !yieldAborted,
         onCompactionBlocked: (failure) => {
           compactionFailure = failure;
           abortRun(false, new Error(failure.message));
@@ -2648,6 +2663,26 @@ export async function runEmbeddedAttempt(
           log.debug(
             `embedded run prompt end: runId=${params.runId} sessionId=${params.sessionId} durationMs=${Date.now() - promptStartedAt}`,
           );
+        }
+
+        // Let an in-flight session abort flush its synthetic toolResult and agent_end
+        // while we still hold the subscription and session lock (bounded to avoid hangs).
+        if (!yieldAborted && aborted && sessionAbortSettled) {
+          const ABORT_SETTLE_TIMEOUT_MS = 5_000;
+          let settleTimer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              sessionAbortSettled,
+              new Promise<void>((resolve) => {
+                settleTimer = setTimeout(resolve, ABORT_SETTLE_TIMEOUT_MS);
+                settleTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (settleTimer) {
+              clearTimeout(settleTimer);
+            }
+          }
         }
 
         // Capture snapshot before compaction wait so we have complete messages if timeout occurs

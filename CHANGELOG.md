@@ -2,6 +2,13 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.26
+
+### Fixes
+
+- Agents/abort: wait for embedded session abort cleanup to settle (with a bounded timeout) before unsubscribing and releasing the session lock, and mark aborted lifecycle endings explicitly.
+- Gateway/chat: always broadcast a terminal `aborted` chat event and clean up run state when an active run is aborted internally without emitting a lifecycle end event.
+
 ## 2026.3.13-cortex.25
 
 ### Fixes

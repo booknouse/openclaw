@@ -33,6 +33,8 @@ export type SubscribeEmbeddedPiSessionParams = {
   onCompactionBlocked?: (failure: { code: string; message: string }) => void;
   /** Keep retryable provider failures nonterminal while the cost router owns fallback. */
   deferModelFallbackErrors?: boolean;
+  /** Report whether the enclosing run was aborted (excluding clean sessions_yield handoffs). */
+  isRunAborted?: () => boolean;
   enforceFinalTag?: boolean;
   config?: OpenClawConfig;
   sessionKey?: string;

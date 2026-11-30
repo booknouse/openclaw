@@ -933,4 +933,44 @@ describe("agent event handler", () => {
       "Disk usage crossed 95 percent on /data and needs cleanup now.",
     );
   });
+
+  it("broadcasts chat aborted and cleans up run state on internal lifecycle abort", () => {
+    const h = createHarness();
+    h.chatRunState.registry.add("run-cost-abort", {
+      sessionKey: "session-cost-abort",
+      clientRunId: "client-cost-abort",
+    });
+
+    h.handler({
+      runId: "run-cost-abort",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "准备改用 gear2only 重跑", delta: "准备改用 gear2only 重跑" },
+    });
+    h.handler({
+      runId: "run-cost-abort",
+      seq: 2,
+      stream: "lifecycle",
+      ts: Date.now(),
+      data: { phase: "end", aborted: true, stopReason: "aborted", endedAt: Date.now() },
+    });
+
+    const aborted = chatBroadcastCalls(h.broadcast).filter(
+      ([, payload]) => payload.state === "aborted",
+    );
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0][1]).toMatchObject({
+      runId: "client-cost-abort",
+      sessionKey: "session-cost-abort",
+      state: "aborted",
+      stopReason: "aborted",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "准备改用 gear2only 重跑" }],
+      },
+    });
+    expect(h.chatRunState.registry.peek("run-cost-abort")).toBeUndefined();
+    expect(h.agentRunSeq.has("run-cost-abort")).toBe(false);
+  });
 });

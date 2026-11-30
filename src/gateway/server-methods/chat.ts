@@ -13,7 +13,7 @@ import type { MsgContext } from "../../auto-reply/templating.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { createReplyPrefixOptions } from "../../channels/reply-prefix.js";
 import { resolveSessionFilePath } from "../../config/sessions.js";
-import { deferAgentRunErrors } from "../../infra/agent-events.js";
+import { clearAgentRunContext, deferAgentRunErrors } from "../../infra/agent-events.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
 import { KeyedAsyncQueue } from "../../plugin-sdk/keyed-async-queue.js";
 import { normalizeInputProvenance, type InputProvenance } from "../../sessions/input-provenance.js";
@@ -1483,12 +1483,51 @@ export const chatHandlers: GatewayRequestHandlers = {
             const reason = lifecycle.pendingError.data.error;
             throw new Error(typeof reason === "string" ? reason : "Agent run failed");
           }
-          if (!agentRunStarted && !lifecycle.ended) {
+          if (!lifecycle.ended) {
             const combinedReply = finalReplyParts
               .map((part) => part.trim())
               .filter(Boolean)
               .join("\n\n")
               .trim();
+            if (agentRunStarted && !combinedReply) {
+              // An agent run exited without emitting a lifecycle terminal event (e.g.
+              // internal runner/cost-wait abort before agent_end). Always notify clients
+              // and release run state so consumers never hang waiting for a terminal frame.
+              const bufferedText = context.chatRunBuffers.get(clientRunId);
+              const partialText = bufferedText && bufferedText.trim() ? bufferedText : undefined;
+              context.chatRunBuffers.delete(clientRunId);
+              context.chatDeltaSentAt.delete(clientRunId);
+              const removed = context.removeChatRun(clientRunId, clientRunId, rawSessionKey);
+              const seq = nextChatSeq({ agentRunSeq: context.agentRunSeq }, clientRunId);
+              const payload = {
+                runId: clientRunId,
+                sessionKey: rawSessionKey,
+                seq,
+                state: "aborted" as const,
+                stopReason: "aborted",
+                message: partialText
+                  ? {
+                      role: "assistant",
+                      content: [{ type: "text", text: partialText }],
+                      timestamp: Date.now(),
+                    }
+                  : undefined,
+              };
+              context.broadcast("chat", payload);
+              context.nodeSendToSession(rawSessionKey, "chat", payload);
+              context.agentRunSeq.delete(clientRunId);
+              if (removed?.clientRunId) {
+                context.agentRunSeq.delete(removed.clientRunId);
+              }
+              clearAgentRunContext(clientRunId);
+              cacheCompletion("aborted");
+              return;
+            }
+            if (agentRunStarted) {
+              context.chatRunBuffers.delete(clientRunId);
+              context.chatDeltaSentAt.delete(clientRunId);
+              context.removeChatRun(clientRunId, clientRunId, rawSessionKey);
+            }
             let message: Record<string, unknown> | undefined;
             if (combinedReply) {
               const { storePath: latestStorePath, entry: latestEntry } =
@@ -1527,7 +1566,7 @@ export const chatHandlers: GatewayRequestHandlers = {
               message,
             });
           }
-          cacheCompletion("ok");
+          cacheCompletion(lifecycle.aborted ? "aborted" : "ok");
         })
         .catch((err) => {
           if (abortController.signal.aborted) {

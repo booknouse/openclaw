@@ -454,7 +454,7 @@ export function createAgentEventHandler({
     clientRunId: string,
     sourceRunId: string,
     seq: number,
-    jobState: "done" | "error",
+    jobState: "done" | "error" | "aborted",
     error?: unknown,
     stopReason?: string,
   ) => {
@@ -467,13 +467,15 @@ export function createAgentEventHandler({
     chatRunState.deltaLastBroadcastLen.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
-    if (jobState === "done") {
+    if (jobState === "done" || jobState === "aborted") {
       const payload = {
         runId: clientRunId,
         sessionKey,
         seq,
-        state: "final" as const,
-        ...(stopReason && { stopReason }),
+        state: jobState === "aborted" ? ("aborted" as const) : ("final" as const),
+        ...(jobState === "aborted"
+          ? { stopReason: stopReason ?? "aborted" }
+          : stopReason && { stopReason }),
         message:
           text && !shouldSuppressSilent
             ? {
@@ -603,6 +605,8 @@ export function createAgentEventHandler({
       } else if (!isAborted && (lifecyclePhase === "end" || lifecyclePhase === "error")) {
         const evtStopReason =
           typeof evt.data?.stopReason === "string" ? evt.data.stopReason : undefined;
+        const jobState =
+          lifecyclePhase === "error" ? "error" : evt.data?.aborted === true ? "aborted" : "done";
         if (chatLink) {
           const finished = chatRunState.registry.shift(evt.runId);
           if (!finished) {
@@ -614,7 +618,7 @@ export function createAgentEventHandler({
             finished.clientRunId,
             evt.runId,
             evt.seq,
-            lifecyclePhase === "error" ? "error" : "done",
+            jobState,
             evt.data?.error,
             evtStopReason,
           );
@@ -624,7 +628,7 @@ export function createAgentEventHandler({
             eventRunId,
             evt.runId,
             evt.seq,
-            lifecyclePhase === "error" ? "error" : "done",
+            jobState,
             evt.data?.error,
             evtStopReason,
           );

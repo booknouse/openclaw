@@ -266,6 +266,62 @@ describe("gateway server chat", () => {
     );
   });
 
+  test("broadcasts aborted when a started run finishes without lifecycle end and lets queued follow-up run", async () => {
+    const events: Array<[string, string, string | undefined]> = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const recordChat = (data: RawData) => {
+      const event = JSON.parse(rawDataToString(data));
+      if (
+        event.event === "chat" &&
+        (event.payload.state === "final" || event.payload.state === "aborted")
+      ) {
+        events.push([
+          event.payload.runId,
+          event.payload.state,
+          extractFirstTextBlock(event.payload.message),
+        ]);
+      }
+    };
+    const send = (id: string) =>
+      rpcReq(ws, "chat.send", { sessionKey: "main", message: "msg " + id, idempotencyKey: id });
+    const first = "internal-abort-first";
+    const second = "internal-abort-second";
+    await getReplyFromConfig.withImplementation(
+      async (_ctx, opts) => {
+        const id = opts!.runId!;
+        if (id === first) {
+          opts?.onAgentRunStart?.(id);
+          await gate;
+          // Simulate internal runner/cost-wait abort exiting before agent_end fires.
+          return undefined;
+        }
+        return { text: "reply:" + id };
+      },
+      async () => {
+        ws.on("message", recordChat);
+        try {
+          expect((await send(first)).ok).toBe(true);
+          expect((await send(second)).ok).toBe(true);
+          releaseFirst();
+          const waitedFirst = await rpcReq(ws, "agent.wait", { runId: first, timeoutMs: 1_000 });
+          expect(waitedFirst.ok).toBe(true);
+          expect(waitedFirst.payload).toMatchObject({ status: "error", error: "aborted" });
+          await waitForAgentRunOk(second);
+          expect(events).toEqual([
+            [first, "aborted", undefined],
+            [second, "final", "reply:" + second],
+          ]);
+        } finally {
+          releaseFirst();
+          ws.off("message", recordChat);
+        }
+      },
+    );
+  });
+
   test("sanitizes inbound chat.send message text and rejects null bytes", async () => {
     const nullByteRes = await rpcReq(ws, "chat.send", {
       sessionKey: "main",

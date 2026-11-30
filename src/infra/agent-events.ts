@@ -29,13 +29,14 @@ type ChatRunLifecycle = {
   signal: AbortSignal;
   error?: AgentEvent;
   ended: boolean;
+  aborted: boolean;
 };
 const chatRunLifecycles = new Map<string, ChatRunLifecycle>();
 
 // Pi emits agent_end before it decides to retry. Keep an attempt error private
 // until chat dispatch has also finished its provider fallback and HTTP retries.
 export function deferAgentRunErrors(runId: string, sessionKey: string, signal: AbortSignal) {
-  const run: ChatRunLifecycle = { sessionKey, signal, ended: false };
+  const run: ChatRunLifecycle = { sessionKey, signal, ended: false, aborted: false };
   chatRunLifecycles.set(runId, run);
   return {
     get pendingError() {
@@ -43,6 +44,9 @@ export function deferAgentRunErrors(runId: string, sessionKey: string, signal: A
     },
     get ended() {
       return run.ended;
+    },
+    get aborted() {
+      return run.aborted;
     },
     finish() {
       if (chatRunLifecycles.get(runId) === run) {
@@ -113,6 +117,7 @@ export function emitAgentEvent(event: AgentEvent) {
     }
     chat.error = undefined;
     chat.ended = true;
+    chat.aborted = event.data.phase === "end" && event.data.aborted === true;
   }
   const nextSeq = (seqByRun.get(event.runId) ?? 0) + 1;
   seqByRun.set(event.runId, nextSeq);
