@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.29
+
+### Fixes
+
+- Gateway/chat: align `chat.send` abort-controller expiration (`expiresAtMs`) with the two-tier hard max timeout ceiling (`resolveRunTimeoutBudget(...).hardMaxTimeoutMs`) and refresh it when a queued run starts executing, preventing `server-maintenance` from aborting progress-extended runs at `baseTimeout + 60s`.
+
 ## 2026.3.13-cortex.28
 
 ### Changes

@@ -5,6 +5,7 @@ import { resolveSessionAgentId } from "../../agents/agent-scope.js";
 import { cancelForegroundExecForSession } from "../../agents/bash-process-cancel.js";
 import { getCompactionStatus } from "../../agents/compaction-status.js";
 import { resolveThinkingDefault } from "../../agents/model-selection.js";
+import { resolveRunTimeoutBudget } from "../../agents/pi-embedded-runner/run/run-timeout-controller.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
 import { isControlCommandMessage } from "../../auto-reply/command-detection.js";
 import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
@@ -1254,6 +1255,10 @@ export const chatHandlers: GatewayRequestHandlers = {
       cfg,
       overrideMs: p.timeoutMs,
     });
+    const hardMaxTimeoutMs = resolveRunTimeoutBudget({
+      baseTimeoutMs: timeoutMs,
+      cfg,
+    }).hardMaxTimeoutMs;
     const now = Date.now();
     const clientRunId = p.idempotencyKey;
 
@@ -1330,7 +1335,7 @@ export const chatHandlers: GatewayRequestHandlers = {
         sessionId: entry?.sessionId ?? clientRunId,
         sessionKey: rawSessionKey,
         startedAtMs: now,
-        expiresAtMs: resolveChatRunExpiresAtMs({ now, timeoutMs }),
+        expiresAtMs: resolveChatRunExpiresAtMs({ now, timeoutMs: hardMaxTimeoutMs }),
         ownerConnId: normalizeOptionalText(client?.connId),
         ownerDeviceId: normalizeOptionalText(client?.connect?.device?.id),
       };
@@ -1443,6 +1448,10 @@ export const chatHandlers: GatewayRequestHandlers = {
             images: parsedImages.length > 0 ? parsedImages : undefined,
             onAgentRunStart: (runId) => {
               abortEntry.waitingForRun = false;
+              abortEntry.expiresAtMs = Math.max(
+                abortEntry.expiresAtMs,
+                resolveChatRunExpiresAtMs({ now: Date.now(), timeoutMs: hardMaxTimeoutMs }),
+              );
               agentRunStarted = true;
               const connId = typeof client?.connId === "string" ? client.connId : undefined;
               const wantsToolEvents = hasGatewayClientCap(

@@ -18,6 +18,8 @@ const mockState = vi.hoisted(() => ({
   triggerAgentRunStart: false,
   agentRunId: "run-agent-1",
   sessionEntry: {} as Record<string, unknown>,
+  agentDefaults: undefined as Record<string, unknown> | undefined,
+  onDispatch: undefined as (() => Promise<void> | void) | undefined,
   lastDispatchCtx: undefined as MsgContext | undefined,
 }));
 
@@ -39,6 +41,7 @@ vi.mock("../session-utils.js", async (importOriginal) => {
         session: {
           mainKey: mockState.mainSessionKey,
         },
+        ...(mockState.agentDefaults ? { agents: { defaults: mockState.agentDefaults } } : {}),
       },
       storePath: path.join(path.dirname(mockState.transcriptPath), "sessions.json"),
       entry: {
@@ -67,6 +70,9 @@ vi.mock("../../auto-reply/dispatch.js", () => ({
       mockState.lastDispatchCtx = params.ctx;
       if (mockState.triggerAgentRunStart) {
         params.replyOptions?.onAgentRunStart?.(mockState.agentRunId);
+      }
+      if (mockState.onDispatch) {
+        await mockState.onDispatch();
       }
       params.dispatcher.sendFinalReply({ text: mockState.finalText });
       params.dispatcher.markComplete();
@@ -220,6 +226,8 @@ describe("chat directive tag stripping for non-streaming final payloads", () => 
     mockState.triggerAgentRunStart = false;
     mockState.agentRunId = "run-agent-1";
     mockState.sessionEntry = {};
+    mockState.agentDefaults = undefined;
+    mockState.onDispatch = undefined;
     mockState.lastDispatchCtx = undefined;
   });
 
@@ -1037,4 +1045,58 @@ it("rejects opt-in sends during this session's compaction before acknowledging",
   } finally {
     endCompaction(mockState.sessionId, op, "succeeded");
   }
+});
+
+describe("chat.send abort controller expiration alignment", () => {
+  afterEach(() => {
+    mockState.agentDefaults = undefined;
+    mockState.onDispatch = undefined;
+    mockState.triggerAgentRunStart = false;
+  });
+
+  it("aligns abortEntry.expiresAtMs to the two-tier hard max timeout cap (30m default)", async () => {
+    createTranscriptFixture("chat-send-hard-timeout-");
+    mockState.finalText = "ok";
+    mockState.agentDefaults = { timeoutSeconds: 900 };
+    const context = createChatContext();
+    let observedDurationMs: number | undefined;
+    mockState.onDispatch = () => {
+      const entry = context.chatAbortControllers.get("run-hard-cap");
+      if (entry) {
+        observedDurationMs = entry.expiresAtMs - entry.startedAtMs;
+      }
+    };
+
+    await runNonStreamingChatSend({
+      context,
+      respond: vi.fn(),
+      idempotencyKey: "run-hard-cap",
+    });
+
+    // 15m base extends to 30m hard cap + 60s gateway grace = 31m.
+    expect(observedDurationMs).toBe(30 * 60_000 + 60_000);
+  });
+
+  it("keeps abortEntry.expiresAtMs at base timeout when maxTimeoutSeconds=0 disables extensions", async () => {
+    createTranscriptFixture("chat-send-base-timeout-");
+    mockState.finalText = "ok";
+    mockState.agentDefaults = { timeoutSeconds: 900, maxTimeoutSeconds: 0 };
+    const context = createChatContext();
+    let observedDurationMs: number | undefined;
+    mockState.onDispatch = () => {
+      const entry = context.chatAbortControllers.get("run-base-only");
+      if (entry) {
+        observedDurationMs = entry.expiresAtMs - entry.startedAtMs;
+      }
+    };
+
+    await runNonStreamingChatSend({
+      context,
+      respond: vi.fn(),
+      idempotencyKey: "run-base-only",
+    });
+
+    // 15m base + 60s gateway grace = 16m.
+    expect(observedDurationMs).toBe(15 * 60_000 + 60_000);
+  });
 });
