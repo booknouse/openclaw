@@ -1,4 +1,8 @@
-import { deriveSessionTotalTokens, type NormalizedUsage } from "../../agents/usage.js";
+import {
+  derivePromptTokens,
+  deriveSessionTotalTokens,
+  type NormalizedUsage,
+} from "../../agents/usage.js";
 import { incrementCompactionCount } from "./session-updates.js";
 import { persistSessionUsageUpdate } from "./session-usage.js";
 
@@ -9,6 +13,7 @@ type IncrementRunCompactionCountParams = Omit<
   "tokensAfter"
 > & {
   lastCallUsage?: NormalizedUsage;
+  compactionTokensAfter?: number;
   contextTokensUsed?: number;
 };
 
@@ -19,12 +24,17 @@ export async function persistRunSessionUsage(params: PersistRunSessionUsageParam
 export async function incrementRunCompactionCount(
   params: IncrementRunCompactionCountParams,
 ): Promise<number | undefined> {
-  const tokensAfterCompaction = params.lastCallUsage
+  const hasLastCallPrompt = derivePromptTokens(params.lastCallUsage) !== undefined;
+  const tokensAfterCompaction = hasLastCallPrompt
     ? deriveSessionTotalTokens({
         usage: params.lastCallUsage,
         contextTokens: params.contextTokensUsed,
       })
-    : undefined;
+    : typeof params.compactionTokensAfter === "number" &&
+        Number.isFinite(params.compactionTokensAfter) &&
+        params.compactionTokensAfter > 0
+      ? Math.floor(params.compactionTokensAfter)
+      : undefined;
   return incrementCompactionCount({
     sessionEntry: params.sessionEntry,
     sessionStore: params.sessionStore,

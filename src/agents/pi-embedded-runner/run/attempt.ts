@@ -37,6 +37,7 @@ import { createAnthropicPayloadLogger } from "../../anthropic-payload-log.js";
 import {
   backgroundCompactionEnabled,
   commitReadyBackgroundCompaction,
+  estimateBackgroundContextTokens,
   scheduleBackgroundCompaction,
 } from "../../background-compaction.js";
 import {
@@ -2395,8 +2396,10 @@ export async function runEmbeddedAttempt(
         didSendViaMessagingTool,
         getLastToolError,
         getUsageTotals,
+        getLastCallUsage,
         getLastAssistantMessage,
         getCompactionCount,
+        getCompactionTokensAfter,
       } = subscription;
 
       const queueHandle: EmbeddedPiQueueHandle = {
@@ -2979,6 +2982,25 @@ export async function runEmbeddedAttempt(
           });
       }
 
+      const lastCallUsage = getLastCallUsage?.();
+      let compactionTokensAfter = getCompactionTokensAfter?.();
+      if (
+        compactionTokensAfter === undefined &&
+        backgroundCompactionCommitted &&
+        !lastCallUsage &&
+        Array.isArray(messagesSnapshot) &&
+        messagesSnapshot.length > 0
+      ) {
+        try {
+          const estimated = estimateBackgroundContextTokens(messagesSnapshot);
+          if (Number.isFinite(estimated) && estimated > 0) {
+            compactionTokensAfter = Math.floor(estimated);
+          }
+        } catch {
+          // Best-effort post-compaction estimate.
+        }
+      }
+
       return {
         aborted,
         timedOut,
@@ -3002,8 +3024,10 @@ export async function runEmbeddedAttempt(
           lastAssistant?.errorMessage && isCloudCodeAssistFormatError(lastAssistant.errorMessage),
         ),
         attemptUsage: getUsageTotals(),
+        lastCallUsage,
         compactionFailure,
         compactionCount: getCompactionCount() + (backgroundCompactionCommitted ? 1 : 0),
+        compactionTokensAfter,
         // Client tool call detected (OpenResponses hosted tools)
         clientToolCall: clientToolCallDetected ?? undefined,
         yieldDetected: yieldDetected || undefined,

@@ -257,6 +257,7 @@ export function createFollowupRunner(params: {
           usage,
           lastCallUsage: runResult.meta?.agentMeta?.lastCallUsage,
           promptTokens,
+          compactionTokensAfter: runResult.meta?.agentMeta?.compactionTokensAfter,
           modelUsed,
           providerUsed: fallbackProvider,
           contextTokensUsed,
@@ -333,6 +334,7 @@ export function createFollowupRunner(params: {
           sessionKey,
           storePath,
           lastCallUsage: runResult.meta?.agentMeta?.lastCallUsage,
+          compactionTokensAfter: runResult.meta?.agentMeta?.compactionTokensAfter,
           contextTokensUsed,
         });
         if (queued.run.verboseLevel && queued.run.verboseLevel !== "off") {

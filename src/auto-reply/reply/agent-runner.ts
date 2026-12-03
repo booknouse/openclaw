@@ -494,6 +494,7 @@ export async function runReplyAgent(params: {
       usage,
       lastCallUsage: runResult.meta?.agentMeta?.lastCallUsage,
       promptTokens,
+      compactionTokensAfter: runResult.meta?.agentMeta?.compactionTokensAfter,
       modelUsed,
       providerUsed,
       contextTokensUsed,
@@ -694,6 +695,7 @@ export async function runReplyAgent(params: {
         sessionKey,
         storePath,
         lastCallUsage: runResult.meta?.agentMeta?.lastCallUsage,
+        compactionTokensAfter: runResult.meta?.agentMeta?.compactionTokensAfter,
         contextTokensUsed,
       });
 

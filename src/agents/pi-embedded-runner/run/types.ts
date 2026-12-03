@@ -61,9 +61,11 @@ export type EmbeddedRunAttemptResult = {
   successfulCronAdds?: number;
   cloudCodeAssistFormatError: boolean;
   attemptUsage?: NormalizedUsage;
+  lastCallUsage?: NormalizedUsage;
   /** Protection failure that stopped this attempt before another provider call. */
   compactionFailure?: { code: string; message: string };
   compactionCount?: number;
+  compactionTokensAfter?: number;
   /** Client tool call detected (OpenResponses hosted tools). */
   clientToolCall?: { name: string; params: Record<string, unknown> };
   /** True when sessions_yield tool was called during this attempt. */

@@ -237,4 +237,79 @@ describe("runEmbeddedPiAgent usage reporting", () => {
       { text: failure.message, isError: true },
     ]);
   });
+
+  it("preserves last non-zero call usage when a trailing call aborts with zero usage", async () => {
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce({
+      aborted: true,
+      timedOut: false,
+      timedOutDuringCompaction: false,
+      promptError: new Error("aborted"),
+      sessionIdUsed: "test-session",
+      assistantTexts: [],
+      toolMetas: [],
+      lastAssistant: {
+        role: "assistant",
+        content: [],
+        stopReason: "aborted",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      attemptUsage: { input: 123_734, output: 4_951, cacheRead: 1_442_334, total: 1_571_019 },
+      lastCallUsage: { input: 1_283, output: 66, cacheRead: 132_224, total: 133_573 },
+    } as unknown as Awaited<ReturnType<typeof runEmbeddedAttempt>>);
+
+    const result = await runEmbeddedPiAgent({
+      sessionId: "test-session",
+      sessionKey: "test-key",
+      sessionFile: "/tmp/session.json",
+      workspaceDir: "/tmp/workspace",
+      prompt: "hello",
+      timeoutMs: 30000,
+      runId: "run-aborted-after-tool-loop",
+    });
+
+    expect(result.meta.agentMeta?.lastCallUsage).toEqual({
+      input: 1_283,
+      output: 66,
+      cacheRead: 132_224,
+      total: 133_573,
+    });
+    expect(result.meta.agentMeta?.promptTokens).toBe(133_507);
+  });
+
+  it("reports compactionTokensAfter instead of stale pre-compaction usage on end-of-turn compaction", async () => {
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce({
+      aborted: false,
+      timedOut: false,
+      timedOutDuringCompaction: false,
+      promptError: null,
+      sessionIdUsed: "test-session",
+      assistantTexts: ["done"],
+      toolMetas: [],
+      lastAssistant: {
+        role: "assistant",
+        content: [{ type: "text", text: "done" }],
+        stopReason: "stop",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      attemptUsage: { input: 230, output: 235, cacheRead: 277_504, total: 277_969 },
+      lastCallUsage: undefined,
+      compactionCount: 1,
+      compactionTokensAfter: 29_591,
+    } as unknown as Awaited<ReturnType<typeof runEmbeddedAttempt>>);
+
+    const result = await runEmbeddedPiAgent({
+      sessionId: "test-session",
+      sessionKey: "test-key",
+      sessionFile: "/tmp/session.json",
+      workspaceDir: "/tmp/workspace",
+      prompt: "hello",
+      timeoutMs: 30000,
+      runId: "run-end-of-turn-compaction",
+    });
+
+    expect(result.meta.agentMeta?.compactionCount).toBe(1);
+    expect(result.meta.agentMeta?.compactionTokensAfter).toBe(29_591);
+    expect(result.meta.agentMeta?.lastCallUsage).toBeUndefined();
+    expect(result.meta.agentMeta?.promptTokens).toBeUndefined();
+  });
 });

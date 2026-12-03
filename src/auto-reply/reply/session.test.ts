@@ -1753,6 +1753,38 @@ describe("persistSessionUsageUpdate", () => {
     expect(stored[sessionKey].totalTokens).toBe(250_000);
     expect(stored[sessionKey].totalTokensFresh).toBe(true);
   });
+
+  it("ignores all-zero lastCallUsage and persists compactionTokensAfter when provided", async () => {
+    const storePath = await createStorePath("openclaw-usage-");
+    const sessionKey = "main";
+    await seedSessionStore({
+      storePath,
+      sessionKey,
+      entry: {
+        sessionId: "s1",
+        updatedAt: Date.now(),
+        totalTokens: 277_734,
+        totalTokensFresh: true,
+        inputTokens: 230,
+        cacheRead: 277_504,
+      },
+    });
+
+    await persistSessionUsageUpdate({
+      storePath,
+      sessionKey,
+      usage: { input: 230, output: 235, cacheRead: 277_504, total: 277_969 },
+      lastCallUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      compactionTokensAfter: 29_591,
+      contextTokensUsed: 270_000,
+    });
+
+    const stored = JSON.parse(await fs.readFile(storePath, "utf-8"));
+    expect(stored[sessionKey].totalTokens).toBe(29_591);
+    expect(stored[sessionKey].totalTokensFresh).toBe(true);
+    expect(stored[sessionKey].inputTokens).toBeUndefined();
+    expect(stored[sessionKey].cacheRead).toBeUndefined();
+  });
 });
 
 describe("initSessionState stale threadId fallback", () => {

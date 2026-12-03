@@ -237,6 +237,8 @@ function buildErrorAgentMeta(params: {
   lastAssistant?: { usage?: unknown } | null;
   /** API-reported total from the most recent call, mirroring the success path correction. */
   lastTurnTotal?: number;
+  compactionCount?: number;
+  compactionTokensAfter?: number;
 }): EmbeddedPiAgentMeta {
   const usage = toNormalizedUsage(params.usageAccumulator);
   // Apply the same lastTurnTotal correction the success path uses so
@@ -244,10 +246,17 @@ function buildErrorAgentMeta(params: {
   if (usage && params.lastTurnTotal && params.lastTurnTotal > 0) {
     usage.total = params.lastTurnTotal;
   }
-  const lastCallUsage = params.lastAssistant
-    ? normalizeUsage(params.lastAssistant.usage as UsageLike)
-    : undefined;
-  const promptTokens = derivePromptTokens(params.lastRunPromptUsage);
+  const lastCallUsage =
+    derivePromptTokens(params.lastRunPromptUsage) !== undefined
+      ? params.lastRunPromptUsage
+      : undefined;
+  const promptTokens = derivePromptTokens(lastCallUsage);
+  const compactionTokensAfter =
+    typeof params.compactionTokensAfter === "number" &&
+    Number.isFinite(params.compactionTokensAfter) &&
+    params.compactionTokensAfter > 0
+      ? Math.floor(params.compactionTokensAfter)
+      : undefined;
   return {
     sessionId: params.sessionId,
     provider: params.provider,
@@ -256,6 +265,10 @@ function buildErrorAgentMeta(params: {
     ...(usage ? { usage } : {}),
     ...(lastCallUsage ? { lastCallUsage } : {}),
     ...(promptTokens ? { promptTokens } : {}),
+    ...(params.compactionCount && params.compactionCount > 0
+      ? { compactionCount: params.compactionCount }
+      : {}),
+    ...(compactionTokensAfter !== undefined ? { compactionTokensAfter } : {}),
   };
 }
 
@@ -869,6 +882,7 @@ async function runEmbeddedPiAgentInner(
       const usageAccumulator = createUsageAccumulator();
       let lastRunPromptUsage: ReturnType<typeof normalizeUsage> | undefined;
       let autoCompactionCount = 0;
+      let lastCompactionTokensAfter: number | undefined;
       let runLoopIterations = 0;
       let overloadFailoverAttempts = 0;
       const maybeMarkAuthProfileFailure = async (failure: {
@@ -956,6 +970,8 @@ async function runEmbeddedPiAgentInner(
                   usageAccumulator,
                   lastRunPromptUsage,
                   lastTurnTotal,
+                  compactionCount: autoCompactionCount,
+                  compactionTokensAfter: lastCompactionTokensAfter,
                 }),
                 error: { kind: "retry_limit", message },
               },
@@ -1071,13 +1087,44 @@ async function runEmbeddedPiAgentInner(
                 )
               : bootstrapPromptWarningSignaturesSeen);
           const lastAssistantUsage = normalizeUsage(lastAssistant?.usage as UsageLike);
+          const lastAssistantPromptUsage =
+            derivePromptTokens(lastAssistantUsage) !== undefined ? lastAssistantUsage : undefined;
+          const attemptLastCallUsage =
+            derivePromptTokens(attempt.lastCallUsage) !== undefined
+              ? attempt.lastCallUsage
+              : undefined;
+          const attemptCompactionTokensAfter =
+            typeof attempt.compactionTokensAfter === "number" &&
+            Number.isFinite(attempt.compactionTokensAfter) &&
+            attempt.compactionTokensAfter > 0
+              ? Math.floor(attempt.compactionTokensAfter)
+              : undefined;
+          const attemptCompactionCount = Math.max(0, attempt.compactionCount ?? 0);
           const attemptUsage = attempt.attemptUsage ?? lastAssistantUsage;
           mergeUsageIntoAccumulator(usageAccumulator, attemptUsage);
-          // Keep prompt size from the latest model call so session totalTokens
-          // reflects current context usage, not accumulated tool-loop usage.
-          lastRunPromptUsage = lastAssistantUsage ?? attemptUsage;
-          lastTurnTotal = lastAssistantUsage?.total ?? attemptUsage?.total;
-          const attemptCompactionCount = Math.max(0, attempt.compactionCount ?? 0);
+          // Keep prompt size from the latest non-zero individual model call so
+          // session totalTokens reflects current context usage, never accumulated
+          // tool-loop usage or an aborted 0-usage final message.
+          const singleCallUsage =
+            attemptLastCallUsage ??
+            (attemptCompactionCount > 0 && attemptCompactionTokensAfter !== undefined
+              ? undefined
+              : lastAssistantPromptUsage);
+          if (singleCallUsage) {
+            lastRunPromptUsage = singleCallUsage;
+            lastCompactionTokensAfter = undefined;
+          } else if (attemptCompactionCount > 0) {
+            lastRunPromptUsage = undefined;
+            lastCompactionTokensAfter = attemptCompactionTokensAfter;
+          }
+          lastTurnTotal =
+            (singleCallUsage?.total && singleCallUsage.total > 0
+              ? singleCallUsage.total
+              : undefined) ??
+            (lastAssistantUsage?.total && lastAssistantUsage.total > 0
+              ? lastAssistantUsage.total
+              : undefined) ??
+            attemptUsage?.total;
           autoCompactionCount += attemptCompactionCount;
           const activeErrorContext = resolveActiveErrorContext({
             lastAssistant,
@@ -1261,6 +1308,14 @@ async function runEmbeddedPiAgentInner(
               }
               if (compactResult.compacted) {
                 autoCompactionCount += 1;
+                lastRunPromptUsage = undefined;
+                const compactTokensAfter = compactResult.result?.tokensAfter;
+                lastCompactionTokensAfter =
+                  typeof compactTokensAfter === "number" &&
+                  Number.isFinite(compactTokensAfter) &&
+                  compactTokensAfter > 0
+                    ? Math.floor(compactTokensAfter)
+                    : undefined;
                 log.info(`auto-compaction succeeded for ${provider}/${modelId}; retrying prompt`);
                 continue;
               }
@@ -1350,6 +1405,8 @@ async function runEmbeddedPiAgentInner(
                   lastRunPromptUsage,
                   lastAssistant,
                   lastTurnTotal,
+                  compactionCount: autoCompactionCount,
+                  compactionTokensAfter: lastCompactionTokensAfter,
                 }),
                 systemPromptReport: attempt.systemPromptReport,
                 error: { kind, message: errorText },
@@ -1384,6 +1441,8 @@ async function runEmbeddedPiAgentInner(
                     lastRunPromptUsage,
                     lastAssistant,
                     lastTurnTotal,
+                    compactionCount: autoCompactionCount,
+                    compactionTokensAfter: lastCompactionTokensAfter,
                   }),
                   systemPromptReport: attempt.systemPromptReport,
                   error: { kind: "role_ordering", message: errorText },
@@ -1416,6 +1475,8 @@ async function runEmbeddedPiAgentInner(
                     lastRunPromptUsage,
                     lastAssistant,
                     lastTurnTotal,
+                    compactionCount: autoCompactionCount,
+                    compactionTokensAfter: lastCompactionTokensAfter,
                   }),
                   systemPromptReport: attempt.systemPromptReport,
                   error: { kind: "image_size", message: errorText },
@@ -1631,17 +1692,22 @@ async function runEmbeddedPiAgentInner(
           // utilization display. The accumulated `usage` sums input tokens
           // across all calls (tool-use loops, compaction retries), which
           // overstates the actual context size. `lastCallUsage` reflects only
-          // the final call, giving an accurate snapshot of current context.
-          const lastCallUsage = normalizeUsage(lastAssistant?.usage as UsageLike);
-          const promptTokens = derivePromptTokens(lastRunPromptUsage);
+          // the latest non-zero individual call, giving an accurate snapshot
+          // of current context even when a trailing call aborts with 0 usage.
+          const lastCallUsage =
+            derivePromptTokens(lastRunPromptUsage) !== undefined ? lastRunPromptUsage : undefined;
+          const promptTokens = derivePromptTokens(lastCallUsage);
           const agentMeta: EmbeddedPiAgentMeta = {
             sessionId: sessionIdUsed,
             provider: lastAssistant?.provider ?? provider,
             model: lastAssistant?.model ?? model.id,
             usage,
-            lastCallUsage: lastCallUsage ?? undefined,
+            lastCallUsage,
             promptTokens,
             compactionCount: autoCompactionCount > 0 ? autoCompactionCount : undefined,
+            ...(lastCompactionTokensAfter !== undefined
+              ? { compactionTokensAfter: lastCompactionTokensAfter }
+              : {}),
           };
 
           const payloads = buildEmbeddedRunPayloads({

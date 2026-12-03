@@ -124,4 +124,132 @@ describe("updateSessionStoreAfterAgentRun", () => {
       "once",
     );
   });
+
+  it("never derives totalTokens from accumulated usage when single-call prompt snapshot is missing", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
+    const storePath = path.join(dir, "sessions.json");
+    const sessionKey = `agent:codex:accumulated:${randomUUID()}`;
+    const sessionId = randomUUID();
+    const sessionStore: Record<string, SessionEntry> = {
+      [sessionKey]: { sessionId, updatedAt: Date.now() },
+    };
+    await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
+
+    await updateSessionStoreAfterAgentRun({
+      cfg: {} as never,
+      sessionId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      defaultProvider: "ddww",
+      defaultModel: "loongx-max",
+      contextTokensOverride: 270_000,
+      result: {
+        payloads: [],
+        meta: {
+          aborted: true,
+          agentMeta: {
+            provider: "ddww",
+            model: "loongx-max",
+            usage: { input: 123_734, output: 4_951, cacheRead: 1_442_334, total: 1_571_019 },
+          },
+        },
+      } as never,
+    });
+
+    const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+    expect(persisted?.totalTokens).toBeUndefined();
+    expect(persisted?.totalTokensFresh).toBe(false);
+    expect(persisted?.inputTokens).toBe(123_734);
+    expect(persisted?.outputTokens).toBe(4_951);
+    expect(persisted?.cacheRead).toBe(0);
+  });
+
+  it("uses lastCallUsage instead of accumulated usage for totalTokens and cache counters", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
+    const storePath = path.join(dir, "sessions.json");
+    const sessionKey = `agent:codex:lastcall:${randomUUID()}`;
+    const sessionId = randomUUID();
+    const sessionStore: Record<string, SessionEntry> = {
+      [sessionKey]: { sessionId, updatedAt: Date.now() },
+    };
+    await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
+
+    await updateSessionStoreAfterAgentRun({
+      cfg: {} as never,
+      sessionId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      defaultProvider: "ddww",
+      defaultModel: "loongx-max",
+      contextTokensOverride: 270_000,
+      result: {
+        payloads: [],
+        meta: {
+          aborted: true,
+          agentMeta: {
+            provider: "ddww",
+            model: "loongx-max",
+            usage: { input: 123_734, output: 4_951, cacheRead: 1_442_334, total: 1_571_019 },
+            lastCallUsage: { input: 1_283, output: 66, cacheRead: 132_224, total: 133_573 },
+          },
+        },
+      } as never,
+    });
+
+    const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+    expect(persisted?.totalTokens).toBe(133_507);
+    expect(persisted?.totalTokensFresh).toBe(true);
+    expect(persisted?.cacheRead).toBe(132_224);
+  });
+
+  it("persists compactionTokensAfter when end-of-turn compaction has no subsequent model call", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
+    const storePath = path.join(dir, "sessions.json");
+    const sessionKey = `agent:codex:compacted:${randomUUID()}`;
+    const sessionId = randomUUID();
+    const sessionStore: Record<string, SessionEntry> = {
+      [sessionKey]: {
+        sessionId,
+        updatedAt: Date.now(),
+        totalTokens: 277_734,
+        totalTokensFresh: true,
+        inputTokens: 230,
+        cacheRead: 277_504,
+      },
+    };
+    await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
+
+    await updateSessionStoreAfterAgentRun({
+      cfg: {} as never,
+      sessionId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      defaultProvider: "ddww",
+      defaultModel: "loongx-llm",
+      contextTokensOverride: 270_000,
+      result: {
+        payloads: [],
+        meta: {
+          aborted: false,
+          agentMeta: {
+            provider: "ddww",
+            model: "loongx-llm",
+            usage: { input: 230, output: 235, cacheRead: 277_504, total: 277_969 },
+            compactionCount: 1,
+            compactionTokensAfter: 29_591,
+          },
+        },
+      } as never,
+    });
+
+    const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+    expect(persisted?.totalTokens).toBe(29_591);
+    expect(persisted?.totalTokensFresh).toBe(true);
+    expect(persisted?.compactionCount).toBe(1);
+    expect(persisted?.inputTokens).toBeUndefined();
+    expect(persisted?.cacheRead).toBeUndefined();
+  });
 });

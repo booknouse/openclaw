@@ -124,6 +124,7 @@ export type EmbeddedPiSubscribeContext = {
   maybeResolveCompactionWait: () => void;
   recordAssistantUsage: (usage: unknown) => void;
   incrementCompactionCount: () => void;
+  recordCompactionTokensAfter?: (tokensAfter: number | undefined) => void;
   getUsageTotals: () => NormalizedUsage | undefined;
   getCompactionCount: () => number;
 };

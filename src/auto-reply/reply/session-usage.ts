@@ -1,5 +1,6 @@
 import { setCliSessionId } from "../../agents/cli-session.js";
 import {
+  derivePromptTokens,
   deriveSessionTotalTokens,
   hasNonzeroUsage,
   type NormalizedUsage,
@@ -47,6 +48,7 @@ export async function persistSessionUsageUpdate(params: {
   providerUsed?: string;
   contextTokensUsed?: number;
   promptTokens?: number;
+  compactionTokensAfter?: number;
   systemPromptReport?: SessionSystemPromptReport;
   cliSessionId?: string;
   logLabel?: string;
@@ -58,13 +60,20 @@ export async function persistSessionUsageUpdate(params: {
 
   const label = params.logLabel ? `${params.logLabel} ` : "";
   const hasUsage = hasNonzeroUsage(params.usage);
+  const lastCallPromptTokens = derivePromptTokens(params.lastCallUsage);
   const hasPromptTokens =
     typeof params.promptTokens === "number" &&
     Number.isFinite(params.promptTokens) &&
     params.promptTokens > 0;
-  const hasFreshContextSnapshot = Boolean(params.lastCallUsage) || hasPromptTokens;
+  const compactionTokensAfter =
+    typeof params.compactionTokensAfter === "number" &&
+    Number.isFinite(params.compactionTokensAfter) &&
+    params.compactionTokensAfter > 0
+      ? Math.floor(params.compactionTokensAfter)
+      : undefined;
+  const hasFreshContextSnapshot = lastCallPromptTokens !== undefined || hasPromptTokens;
 
-  if (hasUsage || hasFreshContextSnapshot) {
+  if (hasUsage || hasFreshContextSnapshot || compactionTokensAfter !== undefined) {
     try {
       await updateSessionStoreEntry({
         storePath,
@@ -75,10 +84,9 @@ export async function persistSessionUsageUpdate(params: {
           // `usage.input` sums input tokens from every API call in the run
           // (tool-use loops, compaction retries), overstating actual context.
           // `lastCallUsage` reflects only the final API call — the true context.
-          const usageForContext = params.lastCallUsage ?? (hasUsage ? params.usage : undefined);
           const totalTokens = hasFreshContextSnapshot
             ? deriveSessionTotalTokens({
-                usage: usageForContext,
+                usage: lastCallPromptTokens !== undefined ? params.lastCallUsage : undefined,
                 contextTokens: resolvedContextTokens,
                 promptTokens: params.promptTokens,
               })
@@ -90,19 +98,38 @@ export async function persistSessionUsageUpdate(params: {
             systemPromptReport: params.systemPromptReport ?? entry.systemPromptReport,
             updatedAt: Date.now(),
           };
-          if (hasUsage) {
-            patch.inputTokens = params.usage?.input ?? 0;
-            patch.outputTokens = params.usage?.output ?? 0;
-            // Cache counters should reflect the latest context snapshot when
-            // available, not accumulated per-call totals across a whole run.
-            const cacheUsage = params.lastCallUsage ?? params.usage;
-            patch.cacheRead = cacheUsage?.cacheRead ?? 0;
-            patch.cacheWrite = cacheUsage?.cacheWrite ?? 0;
+          if (typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens > 0) {
+            if (hasUsage) {
+              patch.inputTokens = params.usage?.input ?? 0;
+              patch.outputTokens = params.usage?.output ?? 0;
+              // Cache counters should reflect the latest context snapshot when
+              // available, not accumulated per-call totals across a whole run.
+              const cacheUsage =
+                lastCallPromptTokens !== undefined ? params.lastCallUsage : undefined;
+              patch.cacheRead = cacheUsage?.cacheRead ?? 0;
+              patch.cacheWrite = cacheUsage?.cacheWrite ?? 0;
+            }
+            patch.totalTokens = totalTokens;
+            patch.totalTokensFresh = true;
+          } else if (compactionTokensAfter !== undefined) {
+            patch.totalTokens = compactionTokensAfter;
+            patch.totalTokensFresh = true;
+            patch.inputTokens = undefined;
+            patch.outputTokens = undefined;
+            patch.cacheRead = undefined;
+            patch.cacheWrite = undefined;
+          } else {
+            if (hasUsage) {
+              patch.inputTokens = params.usage?.input ?? 0;
+              patch.outputTokens = params.usage?.output ?? 0;
+              patch.cacheRead = 0;
+              patch.cacheWrite = 0;
+            }
+            // Missing a last-call snapshot (and promptTokens/compaction fallback)
+            // means context utilization is stale/unknown.
+            patch.totalTokens = undefined;
+            patch.totalTokensFresh = false;
           }
-          // Missing a last-call snapshot (and promptTokens fallback) means
-          // context utilization is stale/unknown.
-          patch.totalTokens = totalTokens;
-          patch.totalTokensFresh = typeof totalTokens === "number";
           return applyCliSessionIdToSessionPatch(params, entry, patch);
         },
       });

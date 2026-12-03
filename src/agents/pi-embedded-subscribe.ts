@@ -20,7 +20,13 @@ import type {
 import { filterToolResultMediaUrls } from "./pi-embedded-subscribe.tools.js";
 import type { SubscribeEmbeddedPiSessionParams } from "./pi-embedded-subscribe.types.js";
 import { formatReasoningMessage, stripDowngradedToolCallText } from "./pi-embedded-utils.js";
-import { hasNonzeroUsage, normalizeUsage, type UsageLike } from "./usage.js";
+import {
+  derivePromptTokens,
+  hasNonzeroUsage,
+  normalizeUsage,
+  type NormalizedUsage,
+  type UsageLike,
+} from "./usage.js";
 
 const THINKING_TAG_SCAN_RE = /<\s*(\/?)\s*(?:think(?:ing)?|thought|antthinking)\s*>/gi;
 const FINAL_TAG_SCAN_RE = /<\s*(\/?)\s*final\s*>/gi;
@@ -88,7 +94,9 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
     cacheWrite: 0,
     total: 0,
   };
+  let lastCallUsage: NormalizedUsage | undefined;
   let compactionCount = 0;
+  let compactionTokensAfter: number | undefined;
 
   const assistantTexts = state.assistantTexts;
   const toolMetas = state.toolMetas;
@@ -284,6 +292,10 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
       usage.total ??
       (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
     usageTotals.total += usageTotal;
+    if (derivePromptTokens(usage) !== undefined) {
+      lastCallUsage = usage;
+      compactionTokensAfter = undefined;
+    }
   };
   const getUsageTotals = () => {
     const hasUsage =
@@ -307,6 +319,14 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
   };
   const incrementCompactionCount = () => {
     compactionCount += 1;
+    // Any prior LLM call's prompt usage reflects pre-compaction context.
+    lastCallUsage = undefined;
+  };
+  const recordCompactionTokensAfter = (tokensAfter: number | undefined) => {
+    compactionTokensAfter =
+      typeof tokensAfter === "number" && Number.isFinite(tokensAfter) && tokensAfter > 0
+        ? Math.floor(tokensAfter)
+        : undefined;
   };
 
   const blockChunking = params.blockReplyChunking;
@@ -641,6 +661,7 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
     maybeResolveCompactionWait,
     recordAssistantUsage,
     incrementCompactionCount,
+    recordCompactionTokensAfter,
     getUsageTotals,
     getCompactionCount: () => compactionCount,
   };
@@ -717,7 +738,9 @@ export function subscribeEmbeddedPiSession(params: SubscribeEmbeddedPiSessionPar
     getLastAssistantMessage: () =>
       state.lastAssistant?.role === "assistant" ? state.lastAssistant : undefined,
     getUsageTotals,
+    getLastCallUsage: () => lastCallUsage,
     getCompactionCount: () => compactionCount,
+    getCompactionTokensAfter: () => compactionTokensAfter,
     waitForCompactionRetry: () => {
       // Reject after unsubscribe so callers treat it as cancellation, not success
       if (state.unsubscribed) {

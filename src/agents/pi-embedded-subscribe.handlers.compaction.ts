@@ -1,8 +1,10 @@
+import { estimateTokens } from "@mariozechner/pi-coding-agent";
 import { emitAgentEvent } from "../infra/agent-events.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { beginCompaction, endCompaction } from "./compaction-status.js";
 import type { EmbeddedPiSubscribeContext } from "./pi-embedded-subscribe.handlers.types.js";
 import { getCompactionSafeguardRuntime } from "./pi-extensions/compaction-safeguard-runtime.js";
+import { stripToolResultDetails } from "./session-transcript-repair.js";
 import { makeZeroUsageSnapshot } from "./usage.js";
 
 export function handleAutoCompactionStart(ctx: EmbeddedPiSubscribeContext) {
@@ -85,6 +87,9 @@ export function handleAutoCompactionEnd(
       clearStaleAssistantUsageOnSessionMessages(ctx);
     }
   }
+  if (hasResult && !wasAborted && !failure) {
+    ctx.recordCompactionTokensAfter?.(estimateCompactionTokensAfter(ctx, evt.result));
+  }
   emitAgentEvent({
     runId: ctx.params.runId,
     stream: "compaction",
@@ -140,5 +145,40 @@ function clearStaleAssistantUsageOnSessionMessages(ctx: EmbeddedPiSubscribeConte
     // pi-coding-agent expects assistant usage to exist when computing context usage.
     // Reset stale snapshots to zeros instead of deleting the field.
     candidate.usage = makeZeroUsageSnapshot();
+  }
+}
+
+function resolvePositiveTokens(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function estimateCompactionTokensAfter(
+  ctx: EmbeddedPiSubscribeContext,
+  result: unknown,
+): number | undefined {
+  const resultRecord =
+    result && typeof result === "object" ? (result as Record<string, unknown>) : undefined;
+  const reportedTokensAfter = resolvePositiveTokens(resultRecord?.tokensAfter);
+  if (reportedTokensAfter !== undefined) {
+    return reportedTokensAfter;
+  }
+  const messages = ctx.params.session?.messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return undefined;
+  }
+  try {
+    let estimated = 0;
+    for (const message of stripToolResultDetails(messages)) {
+      estimated += estimateTokens(message);
+    }
+    const tokensBefore = resolvePositiveTokens(resultRecord?.tokensBefore);
+    if (tokensBefore !== undefined && estimated > tokensBefore) {
+      return undefined;
+    }
+    return resolvePositiveTokens(estimated);
+  } catch {
+    return undefined;
   }
 }

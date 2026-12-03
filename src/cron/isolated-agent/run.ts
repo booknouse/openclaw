@@ -31,7 +31,11 @@ import {
   listDescendantRunsForRequester,
 } from "../../agents/subagent-registry.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
-import { deriveSessionTotalTokens, hasNonzeroUsage } from "../../agents/usage.js";
+import {
+  derivePromptTokens,
+  deriveSessionTotalTokens,
+  hasNonzeroUsage,
+} from "../../agents/usage.js";
 import { ensureAgentWorkspace } from "../../agents/workspace.js";
 import {
   normalizeThinkLevel,
@@ -717,7 +721,15 @@ export async function runCronIsolatedAgentTurn(params: {
       cronSession.sessionEntry.systemPromptReport = finalRunResult.meta.systemPromptReport;
     }
     const usage = finalRunResult.meta?.agentMeta?.usage;
+    const lastCallUsage = finalRunResult.meta?.agentMeta?.lastCallUsage;
     const promptTokens = finalRunResult.meta?.agentMeta?.promptTokens;
+    const rawCompactionTokensAfter = finalRunResult.meta?.agentMeta?.compactionTokensAfter;
+    const compactionTokensAfter =
+      typeof rawCompactionTokensAfter === "number" &&
+      Number.isFinite(rawCompactionTokensAfter) &&
+      rawCompactionTokensAfter > 0
+        ? Math.floor(rawCompactionTokensAfter)
+        : undefined;
     const modelUsed = finalRunResult.meta?.agentMeta?.model ?? fallbackModel ?? model;
     const providerUsed = finalRunResult.meta?.agentMeta?.provider ?? fallbackProvider ?? provider;
     const contextTokens =
@@ -734,14 +746,20 @@ export async function runCronIsolatedAgentTurn(params: {
         setCliSessionId(cronSession.sessionEntry, providerUsed, cliSessionId);
       }
     }
+    const lastCallPromptTokens = derivePromptTokens(lastCallUsage);
+    const hasPromptTokens =
+      typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens > 0;
+    const hasFreshContextSnapshot = lastCallPromptTokens !== undefined || hasPromptTokens;
     if (hasNonzeroUsage(usage)) {
       const input = usage.input ?? 0;
       const output = usage.output ?? 0;
-      const totalTokens = deriveSessionTotalTokens({
-        usage,
-        contextTokens,
-        promptTokens,
-      });
+      const totalTokens = hasFreshContextSnapshot
+        ? deriveSessionTotalTokens({
+            usage: lastCallPromptTokens !== undefined ? lastCallUsage : undefined,
+            contextTokens,
+            promptTokens,
+          })
+        : undefined;
       cronSession.sessionEntry.inputTokens = input;
       cronSession.sessionEntry.outputTokens = output;
       const telemetryUsage: NonNullable<CronRunTelemetry["usage"]> = {
@@ -752,12 +770,23 @@ export async function runCronIsolatedAgentTurn(params: {
         cronSession.sessionEntry.totalTokens = totalTokens;
         cronSession.sessionEntry.totalTokensFresh = true;
         telemetryUsage.total_tokens = totalTokens;
+        const cacheUsage = lastCallPromptTokens !== undefined ? lastCallUsage : undefined;
+        cronSession.sessionEntry.cacheRead = cacheUsage?.cacheRead ?? 0;
+        cronSession.sessionEntry.cacheWrite = cacheUsage?.cacheWrite ?? 0;
+      } else if (compactionTokensAfter !== undefined) {
+        cronSession.sessionEntry.totalTokens = compactionTokensAfter;
+        cronSession.sessionEntry.totalTokensFresh = true;
+        telemetryUsage.total_tokens = compactionTokensAfter;
+        cronSession.sessionEntry.inputTokens = undefined;
+        cronSession.sessionEntry.outputTokens = undefined;
+        cronSession.sessionEntry.cacheRead = undefined;
+        cronSession.sessionEntry.cacheWrite = undefined;
       } else {
         cronSession.sessionEntry.totalTokens = undefined;
         cronSession.sessionEntry.totalTokensFresh = false;
+        cronSession.sessionEntry.cacheRead = 0;
+        cronSession.sessionEntry.cacheWrite = 0;
       }
-      cronSession.sessionEntry.cacheRead = usage.cacheRead ?? 0;
-      cronSession.sessionEntry.cacheWrite = usage.cacheWrite ?? 0;
 
       telemetry = {
         model: modelUsed,
@@ -765,6 +794,14 @@ export async function runCronIsolatedAgentTurn(params: {
         usage: telemetryUsage,
       };
     } else {
+      if (compactionTokensAfter !== undefined) {
+        cronSession.sessionEntry.totalTokens = compactionTokensAfter;
+        cronSession.sessionEntry.totalTokensFresh = true;
+        cronSession.sessionEntry.inputTokens = undefined;
+        cronSession.sessionEntry.outputTokens = undefined;
+        cronSession.sessionEntry.cacheRead = undefined;
+        cronSession.sessionEntry.cacheWrite = undefined;
+      }
       telemetry = {
         model: modelUsed,
         provider: providerUsed,

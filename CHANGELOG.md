@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.27
+
+### Fixes
+
+- Agents/usage: track the latest non-zero individual LLM call (`lastCallUsage`) separately from multi-step run totals so trailing aborted zero-usage calls cannot drop context usage or fall back to accumulated tool-loop sums.
+- Sessions/usage: forbid `commands/agent/session-store`, `cron/isolated-agent`, and `auto-reply/reply/session-usage` from deriving `SessionEntry.totalTokens` from accumulated run usage.
+- Agents/compaction: clear stale pre-compaction `lastCallUsage` on successful auto-compaction and persist post-compaction `compactionTokensAfter` (or mark `totalTokensFresh = false` when unavailable) when end-of-turn compaction has no subsequent model call.
+
 ## 2026.3.13-cortex.26
 
 ### Fixes
