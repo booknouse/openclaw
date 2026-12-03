@@ -131,6 +131,14 @@ import { getDmHistoryLimitFromSessionKey, limitHistoryTurns } from "../history.j
 import { log } from "../logger.js";
 import { buildModelAliasLines } from "../model.js";
 import {
+  beginPromptCacheObservation,
+  collectPromptCacheToolNames,
+  completePromptCacheObservation,
+  extractAttemptCacheReadSequence,
+  resolveObservedCacheRetention,
+  type PromptCacheChange,
+} from "../prompt-cache-observability.js";
+import {
   clearActiveEmbeddedRun,
   type EmbeddedPiQueueHandle,
   setActiveEmbeddedRun,
@@ -157,6 +165,13 @@ import {
 } from "./compaction-timeout.js";
 import { pruneProcessedHistoryImages } from "./history-image-prune.js";
 import { detectAndLoadPromptImages } from "./images.js";
+import {
+  createTwoTierRunTimeoutController,
+  resolveLlmIdleTimeoutMs,
+  resolveRunTimeoutBudget,
+  wrapStreamFnWithIdleTimeout,
+  wrapStreamFnWithSoftWrapUp,
+} from "./run-timeout-controller.js";
 import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
 
 type PromptBuildHookRunner = {
@@ -1758,11 +1773,18 @@ export async function runEmbeddedAttempt(
     const systemPromptOverride = createSystemPromptOverride(appendPrompt);
     let systemPromptText = systemPromptOverride();
 
+    const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
+    const timeoutBudget = resolveRunTimeoutBudget({
+      baseTimeoutMs: params.timeoutMs,
+      cfg: params.config,
+      isProbeSession,
+    });
     const sessionLock = await acquireSessionWriteLock({
       sessionFile: params.sessionFile,
       maxHoldMs: resolveSessionLockMaxHoldFromTimeout({
-        timeoutMs: params.timeoutMs,
+        timeoutMs: timeoutBudget.hardMaxTimeoutMs,
       }),
+      staleMs: Math.max(30 * 60 * 1000, timeoutBudget.hardMaxTimeoutMs + 5 * 60 * 1000),
     });
 
     let sessionManager: ReturnType<typeof guardSessionManager> | undefined;
@@ -1936,6 +1958,9 @@ export async function runEmbeddedAttempt(
       queueYieldInterruptForSession = () => {
         queueSessionsYieldInterruptMessage(activeSession);
       };
+      const toolResultGuardCacheKey = params.sessionId?.trim()
+        ? `${params.sessionFile ?? ""}\0${params.sessionId.trim()}`
+        : undefined;
       removeToolResultContextGuard = installToolResultContextGuard({
         agent: activeSession.agent,
         contextWindowTokens: Math.max(
@@ -1944,6 +1969,7 @@ export async function runEmbeddedAttempt(
             params.model.contextWindow ?? params.model.maxTokens ?? DEFAULT_CONTEXT_TOKENS,
           ),
         ),
+        stickyCacheKey: toolResultGuardCacheKey,
       });
       const cacheTrace = createCacheTrace({
         cfg: params.config,
@@ -1969,6 +1995,7 @@ export async function runEmbeddedAttempt(
 
       // Ollama native API: bypass SDK's streamSimple and use direct /api/chat calls
       // for reliable streaming + tool calling support (#11828).
+      let streamStrategy = params.model.api ? `stream-simple:${params.model.api}` : "stream-simple";
       if (params.model.api === "ollama") {
         // Prioritize configured provider baseUrl so Docker/remote Ollama hosts work reliably.
         const providerConfig = params.config?.models?.providers?.[params.model.provider];
@@ -1980,15 +2007,18 @@ export async function runEmbeddedAttempt(
         });
         activeSession.agent.streamFn = ollamaStreamFn;
         ensureCustomApiRegistered(params.model.api, ollamaStreamFn);
+        streamStrategy = "ollama";
       } else if (params.model.api === "openai-responses" && params.provider === "openai") {
         const wsApiKey = await params.authStorage.getApiKey(params.provider);
         if (wsApiKey) {
           activeSession.agent.streamFn = createOpenAIWebSocketStreamFn(wsApiKey, params.sessionId, {
             signal: runAbortController.signal,
           });
+          streamStrategy = "openai-websocket";
         } else {
           log.warn(`[ws-stream] no API key for provider=${params.provider}; using HTTP transport`);
           activeSession.agent.streamFn = streamSimple;
+          streamStrategy = "session-http-fallback";
         }
       } else {
         // Force a stable streamFn reference so vitest can reliably mock @mariozechner/pi-ai.
@@ -2035,7 +2065,53 @@ export async function runEmbeddedAttempt(
         },
         params.thinkLevel,
         sessionAgentId,
+        {
+          timeoutMs: params.timeoutMs,
+        },
       );
+
+      const llmIdleTimeoutMs = resolveLlmIdleTimeoutMs({
+        baseTimeoutMs: timeoutBudget.baseTimeoutMs,
+        hardMaxTimeoutMs: timeoutBudget.hardMaxTimeoutMs,
+        thinkLevel: params.thinkLevel,
+        cfg: params.config,
+        isProbeSession,
+      });
+      if (llmIdleTimeoutMs !== undefined) {
+        activeSession.agent.streamFn = wrapStreamFnWithIdleTimeout({
+          baseStreamFn: activeSession.agent.streamFn ?? streamSimple,
+          idleTimeoutMs: llmIdleTimeoutMs,
+          onIdleTimeout: ({ idleTimeoutMs: ms }) => {
+            log.warn(
+              `embedded run llm idle timeout: runId=${params.runId} sessionId=${params.sessionId} ` +
+                `provider=${params.provider}/${params.modelId} idleTimeoutMs=${ms}`,
+            );
+          },
+        });
+      }
+
+      let getRemainingHardTimeoutMs = () => timeoutBudget.hardMaxTimeoutMs;
+      if (timeoutBudget.wrapUpLeadMs > 0) {
+        activeSession.agent.streamFn = wrapStreamFnWithSoftWrapUp({
+          baseStreamFn: activeSession.agent.streamFn ?? streamSimple,
+          wrapUpLeadMs: timeoutBudget.wrapUpLeadMs,
+          getRemainingHardMs: () => getRemainingHardTimeoutMs(),
+          onInject: (remainingMs) => {
+            log.info(
+              `embedded run soft wrap-up notice injected: runId=${params.runId} sessionId=${params.sessionId} ` +
+                `remainingMs=${remainingMs} hardMaxTimeoutMs=${timeoutBudget.hardMaxTimeoutMs}`,
+            );
+          },
+        });
+      }
+
+      const cacheObservabilityEnabled =
+        Boolean(cacheTrace) || (typeof log.isEnabled === "function" ? log.isEnabled("warn") : true);
+      const promptCacheToolNames = collectPromptCacheToolNames([
+        ...builtInTools,
+        ...allCustomTools,
+      ] as Array<{ name?: string }>);
+      let promptCacheChangesForTurn: PromptCacheChange[] | null = null;
 
       if (cacheTrace) {
         cacheTrace.recordStage("session:loaded", {
@@ -2372,6 +2448,9 @@ export async function runEmbeddedAttempt(
         onAgentEvent: params.onAgentEvent,
         deferModelFallbackErrors: params.modelRoutingFallback,
         isRunAborted: () => aborted && !yieldAborted,
+        isRunTimedOut: () => timedOut && !yieldAborted,
+        isRunYielded: () => yieldDetected || yieldAborted,
+        hasClientToolCall: () => Boolean(clientToolCallDetected),
         onCompactionBlocked: (failure) => {
           compactionFailure = failure;
           abortRun(false, new Error(failure.message));
@@ -2413,12 +2492,25 @@ export async function runEmbeddedAttempt(
       setActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
 
       let abortWarnTimer: NodeJS.Timeout | undefined;
-      const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
-      const abortTimer = setTimeout(
-        () => {
+      const timeoutController = createTwoTierRunTimeoutController({
+        budget: timeoutBudget,
+        onExtend: (info) => {
+          if (!isProbeSession) {
+            log.info(
+              `embedded run timeout extended: runId=${params.runId} sessionId=${params.sessionId} ` +
+                `source=${info.source ?? "progress"} elapsedMs=${info.elapsedMs} ` +
+                `nextDeadlineMs=${info.nextDeadlineMs} hardMaxTimeoutMs=${info.hardDeadlineMs} ` +
+                `extensions=${info.extensions}`,
+            );
+          }
+        },
+        onTimeout: (info) => {
           if (!isProbeSession) {
             log.warn(
-              `embedded run timeout: runId=${params.runId} sessionId=${params.sessionId} timeoutMs=${params.timeoutMs}`,
+              `embedded run timeout: runId=${params.runId} sessionId=${params.sessionId} ` +
+                `reason=${info.reason} elapsedMs=${info.elapsedMs} ` +
+                `baseTimeoutMs=${info.baseTimeoutMs} hardMaxTimeoutMs=${info.hardMaxTimeoutMs} ` +
+                `extensions=${info.extensions}`,
             );
           }
           if (
@@ -2444,8 +2536,50 @@ export async function runEmbeddedAttempt(
             }, 10_000);
           }
         },
-        Math.max(1, params.timeoutMs),
-      );
+      });
+      getRemainingHardTimeoutMs = () => timeoutController.getRemainingHardMs();
+      const unsubscribeTimeoutProgress = activeSession.subscribe?.((evt) => {
+        if (!evt || typeof evt !== "object") {
+          return;
+        }
+        const eventRecord = evt as {
+          type?: string;
+          isError?: boolean;
+          result?: unknown;
+          message?: { role?: string; stopReason?: string; content?: unknown };
+        };
+        if (eventRecord.type === "tool_execution_start") {
+          timeoutController.noteProgress("tool_start");
+          return;
+        }
+        if (eventRecord.type === "tool_execution_end") {
+          const resultText =
+            typeof eventRecord.result === "string"
+              ? eventRecord.result
+              : eventRecord.result instanceof Error
+                ? eventRecord.result.message
+                : eventRecord.result && typeof eventRecord.result === "object"
+                  ? JSON.stringify(eventRecord.result)
+                  : "";
+          const blockedLoop = eventRecord.isError === true && resultText.includes("CRITICAL:");
+          if (!blockedLoop) {
+            timeoutController.noteProgress("tool_end");
+          }
+          return;
+        }
+        if (eventRecord.type === "auto_compaction_end") {
+          timeoutController.noteProgress("compaction_end");
+          return;
+        }
+        if (
+          eventRecord.type === "message_end" &&
+          eventRecord.message?.role === "assistant" &&
+          eventRecord.message.stopReason !== "error" &&
+          eventRecord.message.stopReason !== "aborted"
+        ) {
+          timeoutController.noteProgress("assistant_message");
+        }
+      });
 
       let messagesSnapshot: AgentMessage[] = [];
       let sessionIdUsed = activeSession.sessionId;
@@ -2529,6 +2663,41 @@ export async function runEmbeddedAttempt(
               `hooks: applied prependSystemContext/appendSystemContext (${prependSystemLen}+${appendSystemLen} chars)`,
             );
           }
+        }
+
+        if (cacheObservabilityEnabled) {
+          const agentTransport = (activeSession.agent as { transport?: unknown }).transport;
+          const cacheObservation = beginPromptCacheObservation({
+            sessionId: params.sessionId,
+            sessionKey: params.sessionKey,
+            provider: params.provider,
+            modelId: params.modelId,
+            modelApi: params.model.api,
+            cacheRetention: resolveObservedCacheRetention({
+              cfg: params.config,
+              provider: params.provider,
+              modelId: params.modelId,
+              agentId: sessionAgentId,
+              streamParams: params.streamParams,
+            }),
+            thinkLevel: params.thinkLevel,
+            streamStrategy,
+            transport: typeof agentTransport === "string" ? agentTransport : undefined,
+            systemPrompt: systemPromptText,
+            toolNames: promptCacheToolNames,
+          });
+          promptCacheChangesForTurn = cacheObservation.changes;
+          cacheTrace?.recordStage("cache:state", {
+            options: {
+              snapshot: cacheObservation.snapshot,
+              previousCacheRead: cacheObservation.previousCacheRead ?? undefined,
+              changes:
+                cacheObservation.changes?.map((change) => ({
+                  code: change.code,
+                  detail: change.detail,
+                })) ?? undefined,
+            },
+          });
         }
 
         log.debug(`embedded run prompt start: runId=${params.runId} sessionId=${params.sessionId}`);
@@ -2921,7 +3090,8 @@ export async function runEmbeddedAttempt(
             });
         }
       } finally {
-        clearTimeout(abortTimer);
+        timeoutController.dispose();
+        unsubscribeTimeoutProgress?.();
         if (abortWarnTimer) {
           clearTimeout(abortWarnTimer);
         }
@@ -2955,6 +3125,64 @@ export async function runEmbeddedAttempt(
         )
         .map((entry) => ({ toolName: entry.toolName, meta: entry.meta }));
 
+      const attemptUsage = getUsageTotals();
+      const lastCallUsage = getLastCallUsage?.();
+      const totalCompactionCount = getCompactionCount() + (backgroundCompactionCommitted ? 1 : 0);
+
+      if (cacheObservabilityEnabled) {
+        const attemptMessages =
+          messagesSnapshot.length >= prePromptMessageCount
+            ? messagesSnapshot.slice(prePromptMessageCount)
+            : messagesSnapshot;
+        const callCacheReads = extractAttemptCacheReadSequence(attemptMessages);
+        const observedCacheUsage = lastCallUsage ?? attemptUsage;
+        const cacheBreak = completePromptCacheObservation({
+          sessionId: params.sessionId,
+          sessionKey: params.sessionKey,
+          usage: observedCacheUsage,
+          callCacheReads,
+          compactionOccurred: totalCompactionCount > 0,
+        });
+        if (cacheBreak) {
+          const changeSummary =
+            cacheBreak.changes?.map((change) => `${change.code}(${change.detail})`).join(", ") ??
+            "no tracked cache input change";
+          log.warn(
+            `[prompt-cache] cache read dropped ${cacheBreak.previousCacheRead} -> ${cacheBreak.cacheRead} ` +
+              `for ${params.provider}/${params.modelId} via ${streamStrategy}; ${changeSummary}`,
+          );
+          cacheTrace?.recordStage("cache:result", {
+            options: {
+              previousCacheRead: cacheBreak.previousCacheRead,
+              cacheRead: cacheBreak.cacheRead,
+              changes:
+                cacheBreak.changes?.map((change) => ({
+                  code: change.code,
+                  detail: change.detail,
+                })) ?? undefined,
+            },
+          });
+        } else if (cacheTrace && promptCacheChangesForTurn) {
+          cacheTrace.recordStage("cache:result", {
+            note: "state changed without a cache-read break",
+            options: {
+              cacheRead: observedCacheUsage?.cacheRead ?? 0,
+              changes: promptCacheChangesForTurn.map((change) => ({
+                code: change.code,
+                detail: change.detail,
+              })),
+            },
+          });
+        } else if (cacheTrace) {
+          cacheTrace.recordStage("cache:result", {
+            note: "stable cache inputs",
+            options: {
+              cacheRead: observedCacheUsage?.cacheRead ?? 0,
+            },
+          });
+        }
+      }
+
       if (hookRunner?.hasHooks("llm_output")) {
         hookRunner
           .runLlmOutput(
@@ -2965,7 +3193,7 @@ export async function runEmbeddedAttempt(
               model: params.modelId,
               assistantTexts,
               lastAssistant,
-              usage: getUsageTotals(),
+              usage: attemptUsage,
             },
             {
               agentId: hookAgentId,
@@ -2982,7 +3210,6 @@ export async function runEmbeddedAttempt(
           });
       }
 
-      const lastCallUsage = getLastCallUsage?.();
       let compactionTokensAfter = getCompactionTokensAfter?.();
       if (
         compactionTokensAfter === undefined &&
@@ -3023,10 +3250,10 @@ export async function runEmbeddedAttempt(
         cloudCodeAssistFormatError: Boolean(
           lastAssistant?.errorMessage && isCloudCodeAssistFormatError(lastAssistant.errorMessage),
         ),
-        attemptUsage: getUsageTotals(),
+        attemptUsage,
         lastCallUsage,
         compactionFailure,
-        compactionCount: getCompactionCount() + (backgroundCompactionCommitted ? 1 : 0),
+        compactionCount: totalCompactionCount,
         compactionTokensAfter,
         // Client tool call detected (OpenResponses hosted tools)
         clientToolCall: clientToolCallDetected ?? undefined,

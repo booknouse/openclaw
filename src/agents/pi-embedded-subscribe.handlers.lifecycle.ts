@@ -11,6 +11,7 @@ import {
   isLikelyContextOverflowError,
   isFailoverAssistantError,
 } from "./pi-embedded-helpers.js";
+import { isIncompleteTerminalToolUseTurn } from "./pi-embedded-runner/run/incomplete-turn.js";
 import type { EmbeddedPiSubscribeContext } from "./pi-embedded-subscribe.handlers.types.js";
 import { isAssistantMessage } from "./pi-embedded-utils.js";
 
@@ -91,35 +92,80 @@ export function handleAgentEnd(ctx: EmbeddedPiSubscribeContext) {
       },
     });
   } else if (ctx.params.isRunAborted?.()) {
-    ctx.log.debug(`embedded run agent end: runId=${ctx.params.runId} aborted=true`);
+    const timedOut = ctx.params.isRunTimedOut?.() === true;
+    const stopReason = timedOut ? "timeout" : "aborted";
+    ctx.log.debug(
+      `embedded run agent end: runId=${ctx.params.runId} aborted=true stopReason=${stopReason}`,
+    );
     emitAgentEvent({
       runId: ctx.params.runId,
       stream: "lifecycle",
       data: {
         phase: "end",
         aborted: true,
-        stopReason: "aborted",
+        stopReason,
         endedAt: Date.now(),
       },
     });
     void ctx.params.onAgentEvent?.({
       stream: "lifecycle",
-      data: { phase: "end", aborted: true, stopReason: "aborted" },
+      data: { phase: "end", aborted: true, stopReason },
     });
   } else {
-    ctx.log.debug(`embedded run agent end: runId=${ctx.params.runId} isError=${isError}`);
-    emitAgentEvent({
-      runId: ctx.params.runId,
-      stream: "lifecycle",
-      data: {
-        phase: "end",
-        endedAt: Date.now(),
-      },
-    });
-    void ctx.params.onAgentEvent?.({
-      stream: "lifecycle",
-      data: { phase: "end" },
-    });
+    const hadDeterministicSideEffect =
+      ctx.state.deterministicApprovalPromptSent ||
+      (ctx.state.messagingToolSentTexts?.length ?? 0) > 0 ||
+      (ctx.state.messagingToolSentMediaUrls?.length ?? 0) > 0;
+    const incompleteTerminalToolUse =
+      isAssistantMessage(lastAssistant) &&
+      isIncompleteTerminalToolUseTurn({ lastAssistant }) &&
+      !hadDeterministicSideEffect &&
+      ctx.params.isRunYielded?.() !== true &&
+      ctx.params.hasClientToolCall?.() !== true;
+
+    if (incompleteTerminalToolUse) {
+      // Tool-use terminal guard: when the last assistant message ended with a
+      // tool-call stop reason, the turn is incomplete even when pre-tool text
+      // exists — mark as abandoned so lifecycle consumers do not treat an
+      // interrupted tool chain as a clean completion. (#76477)
+      ctx.log.warn(
+        `embedded run agent end: runId=${ctx.params.runId} incompleteToolUse=true stopReason=toolUse`,
+      );
+      emitAgentEvent({
+        runId: ctx.params.runId,
+        stream: "lifecycle",
+        data: {
+          phase: "end",
+          livenessState: "abandoned",
+          replayInvalid: true,
+          stopReason: "toolUse",
+          endedAt: Date.now(),
+        },
+      });
+      void ctx.params.onAgentEvent?.({
+        stream: "lifecycle",
+        data: {
+          phase: "end",
+          livenessState: "abandoned",
+          replayInvalid: true,
+          stopReason: "toolUse",
+        },
+      });
+    } else {
+      ctx.log.debug(`embedded run agent end: runId=${ctx.params.runId} isError=${isError}`);
+      emitAgentEvent({
+        runId: ctx.params.runId,
+        stream: "lifecycle",
+        data: {
+          phase: "end",
+          endedAt: Date.now(),
+        },
+      });
+      void ctx.params.onAgentEvent?.({
+        stream: "lifecycle",
+        data: { phase: "end" },
+      });
+    }
   }
 
   ctx.flushBlockReplyBuffer();

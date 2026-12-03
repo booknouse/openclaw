@@ -226,4 +226,80 @@ describe("handleAgentEnd", () => {
       },
     });
   });
+
+  it("emits timeout stopReason when an internal timeout aborts the run", () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "aborted",
+        errorMessage: "Request was aborted",
+        content: [{ type: "thinking", thinking: "..." }],
+      },
+      { onAgentEvent },
+    );
+    ctx.params.isRunAborted = () => true;
+    ctx.params.isRunTimedOut = () => true;
+
+    handleAgentEnd(ctx);
+
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: {
+        phase: "end",
+        aborted: true,
+        stopReason: "timeout",
+      },
+    });
+  });
+
+  it("marks tool-use terminal with pre-tool text as abandoned (#76477)", () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [
+          { type: "text", text: "Initial analysis..." },
+          { type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/index.ts" } },
+        ],
+      },
+      { onAgentEvent },
+    );
+    ctx.state.assistantTexts = ["Initial analysis..."];
+
+    handleAgentEnd(ctx);
+
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: {
+        phase: "end",
+        livenessState: "abandoned",
+        replayInvalid: true,
+        stopReason: "toolUse",
+      },
+    });
+  });
+
+  it("does not mark yielded or client-tool-call toolUse turns as abandoned", () => {
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "call-1", name: "sessions_yield", arguments: {} }],
+      },
+      { onAgentEvent },
+    );
+    ctx.params.isRunYielded = () => true;
+
+    handleAgentEnd(ctx);
+
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: {
+        phase: "end",
+      },
+    });
+  });
 });

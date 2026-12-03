@@ -4,8 +4,17 @@ import { castAgentMessage } from "../test-helpers/agent-message-fixtures.js";
 import {
   CONTEXT_LIMIT_TRUNCATION_NOTICE,
   PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+  clearToolResultContextGuardWatermark,
   installToolResultContextGuard,
 } from "./tool-result-context-guard.js";
+
+function makeAssistant(text = "ok"): AgentMessage {
+  return castAgentMessage({
+    role: "assistant",
+    content: [{ type: "text", text }],
+    timestamp: Date.now(),
+  });
+}
 
 function makeUser(text: string): AgentMessage {
   return castAgentMessage({
@@ -267,5 +276,202 @@ describe("installToolResultContextGuard", () => {
     expect(newResultText).toBe(PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER);
     expect(oldResult.details).toBeUndefined();
     expect(newResult.details).toBeUndefined();
+  });
+
+  it("ignores unsent toolResult.details payloads when estimating context budget", async () => {
+    const agent = makeGuardableAgent();
+
+    installToolResultContextGuard({
+      agent,
+      contextWindowTokens: 10_000,
+    });
+
+    const contextForNextCall = [
+      makeUser("u".repeat(1_000)),
+      makeToolResultWithDetails("call_1", "a".repeat(1_000), "d".repeat(40_000)),
+      makeToolResultWithDetails("call_2", "b".repeat(1_000), "d".repeat(40_000)),
+    ];
+
+    await agent.transformContext?.(contextForNextCall, new AbortController().signal);
+
+    expect(getToolResultText(contextForNextCall[1])).toBe("a".repeat(1_000));
+    expect(getToolResultText(contextForNextCall[2])).toBe("b".repeat(1_000));
+  });
+
+  it("batch-compacts historical tool results with hysteresis so subsequent steps keep prefix stable", async () => {
+    const agent = makeGuardableAgent();
+
+    // budget = 10_000 * 4 * 0.75 = 30_000; target = 22_500
+    installToolResultContextGuard({
+      agent,
+      contextWindowTokens: 10_000,
+    });
+
+    const contextForNextCall: AgentMessage[] = [
+      makeUser("start"),
+      makeAssistant(),
+      makeToolResult("call_1", "1".repeat(3_000)),
+      makeAssistant(),
+      makeToolResult("call_2", "2".repeat(3_000)),
+      makeAssistant(),
+      makeToolResult("call_3", "3".repeat(3_000)),
+      makeAssistant(),
+      makeToolResult("call_4", "4".repeat(3_000)),
+      makeAssistant(),
+      makeToolResult("call_5", "5".repeat(3_000)),
+      makeAssistant(),
+      makeToolResult("call_6", "6".repeat(2_000)),
+    ];
+
+    // 34_000+ weighted chars > 30_000: compacts call_1 & call_2 down below 22_500 in one batch.
+    await agent.transformContext?.(contextForNextCall, new AbortController().signal);
+    expect(getToolResultText(contextForNextCall[2])).toBe(
+      PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+    );
+    expect(getToolResultText(contextForNextCall[4])).toBe(
+      PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+    );
+    expect(getToolResultText(contextForNextCall[6])).toBe("3".repeat(3_000));
+    expect(getToolResultText(contextForNextCall[12])).toBe("6".repeat(2_000));
+
+    // Subsequent tool calls stay below 30_000 without mutating call_3.
+    contextForNextCall.push(makeAssistant(), makeToolResult("call_7", "7".repeat(2_000)));
+    await agent.transformContext?.(contextForNextCall, new AbortController().signal);
+    expect(getToolResultText(contextForNextCall[6])).toBe("3".repeat(3_000));
+
+    contextForNextCall.push(makeAssistant(), makeToolResult("call_8", "8".repeat(1_500)));
+    await agent.transformContext?.(contextForNextCall, new AbortController().signal);
+    expect(getToolResultText(contextForNextCall[6])).toBe("3".repeat(3_000));
+  });
+
+  it("protects latest-step tool results from extra hysteresis compaction", async () => {
+    const agent = makeGuardableAgent();
+
+    // budget = 30_000, target = 22_500
+    installToolResultContextGuard({
+      agent,
+      contextWindowTokens: 10_000,
+    });
+
+    const contextForNextCall: AgentMessage[] = [
+      makeUser("u".repeat(14_000)),
+      makeAssistant(),
+      makeToolResult("call_old", "a".repeat(4_000)),
+      makeAssistant(),
+      makeToolResult("call_fresh", "b".repeat(4_500)),
+    ];
+
+    // Total = 14_000 + 8_000 + 9_000 = 31_000 > 30_000.
+    // Compacting call_old leaves ~23_100 (<= 30_000, > 22_500); call_fresh must stay intact.
+    await agent.transformContext?.(contextForNextCall, new AbortController().signal);
+    expect(getToolResultText(contextForNextCall[2])).toBe(
+      PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+    );
+    expect(getToolResultText(contextForNextCall[4])).toBe("b".repeat(4_500));
+  });
+
+  it("replays sticky session watermark across disk reloads until hard budget is exceeded", async () => {
+    const cacheKey = "test-session-sticky-watermark";
+    clearToolResultContextGuardWatermark(cacheKey);
+    try {
+      const buildTurn1DiskMessages = (): AgentMessage[] => [
+        makeUser("start"),
+        makeAssistant(),
+        makeToolResult("call_1", "1".repeat(3_000)),
+        makeAssistant(),
+        makeToolResult("call_2", "2".repeat(3_000)),
+        makeAssistant(),
+        makeToolResult("call_3", "3".repeat(3_000)),
+        makeAssistant(),
+        makeToolResult("call_4", "4".repeat(3_000)),
+        makeAssistant(),
+        makeToolResult("call_5", "5".repeat(3_000)),
+        makeAssistant(),
+        makeToolResult("call_6", "6".repeat(2_000)),
+      ];
+
+      // Turn 1: compacts call_1 & call_2 and records watermark = call_2.
+      const agentTurn1 = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentTurn1,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+      });
+      const turn1Messages = buildTurn1DiskMessages();
+      await agentTurn1.transformContext?.(turn1Messages, new AbortController().signal);
+      expect(getToolResultText(turn1Messages[2])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(turn1Messages[4])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(turn1Messages[6])).toBe("3".repeat(3_000));
+
+      // Turn 2: fresh reload from disk with all old results uncompacted + 1 new tool result.
+      // Replaying watermark (call_1..call_2) drops total to ~26_200 <= 30_000 -> call_3 stays untouched!
+      const agentTurn2 = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentTurn2,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+      });
+      const turn2Messages = [
+        ...buildTurn1DiskMessages(),
+        makeAssistant(),
+        makeToolResult("call_7", "7".repeat(2_000)),
+      ];
+      await agentTurn2.transformContext?.(turn2Messages, new AbortController().signal);
+      expect(getToolResultText(turn2Messages[2])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(turn2Messages[4])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(turn2Messages[6])).toBe("3".repeat(3_000));
+
+      // Turn 3: grows further past 30_000 even after replaying call_1..call_2 -> advances watermark.
+      const agentTurn3 = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentTurn3,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+      });
+      const turn3Messages = [
+        ...buildTurn1DiskMessages(),
+        makeAssistant(),
+        makeToolResult("call_7", "7".repeat(2_000)),
+        makeAssistant(),
+        makeToolResult("call_8", "8".repeat(3_000)),
+      ];
+      await agentTurn3.transformContext?.(turn3Messages, new AbortController().signal);
+      expect(getToolResultText(turn3Messages[6])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+
+      // Post-compaction reload where previous watermarked IDs no longer exist resets cleanly.
+      const agentPostCompaction = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentPostCompaction,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+      });
+      const postCompactionMessages: AgentMessage[] = [
+        makeUser("compacted summary"),
+        makeAssistant(),
+        makeToolResult("call_post_1", "p".repeat(8_000)),
+        makeAssistant(),
+        makeToolResult("call_post_2", "q".repeat(8_000)),
+      ];
+      await agentPostCompaction.transformContext?.(
+        postCompactionMessages,
+        new AbortController().signal,
+      );
+      expect(getToolResultText(postCompactionMessages[2])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(postCompactionMessages[4])).toBe("q".repeat(8_000));
+    } finally {
+      clearToolResultContextGuardWatermark(cacheKey);
+    }
   });
 });

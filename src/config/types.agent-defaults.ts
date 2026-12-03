@@ -213,6 +213,17 @@ export type AgentDefaultsConfig = {
   /** Human-like delay between block replies. */
   humanDelay?: HumanDelayConfig;
   timeoutSeconds?: number;
+  /**
+   * Maximum wall-clock ceiling (seconds) when a run keeps making forward progress
+   * beyond `timeoutSeconds`. Set to 0 (or <= timeoutSeconds) to disable extension.
+   * Defaults to min(timeoutSeconds * 2, 1800) when timeoutSeconds >= 60.
+   */
+  maxTimeoutSeconds?: number;
+  /**
+   * Idle timeout (seconds) for a single LLM stream response without events.
+   * Set to 0 to disable. Defaults to 360s for max/xhigh thinking, otherwise 180s.
+   */
+  llmIdleTimeoutSeconds?: number;
   /** Max inbound media size in MB for agent-visible attachments (text note or future image attach). */
   mediaMaxMb?: number;
   /**

@@ -35,6 +35,12 @@ export type SubscribeEmbeddedPiSessionParams = {
   deferModelFallbackErrors?: boolean;
   /** Report whether the enclosing run was aborted (excluding clean sessions_yield handoffs). */
   isRunAborted?: () => boolean;
+  /** Report whether the enclosing run was aborted due to a timeout. */
+  isRunTimedOut?: () => boolean;
+  /** Report whether the enclosing run ended via an intentional sessions_yield handoff. */
+  isRunYielded?: () => boolean;
+  /** Report whether the enclosing run paused for a hosted client tool call. */
+  hasClientToolCall?: () => boolean;
   enforceFinalTag?: boolean;
   config?: OpenClawConfig;
   sessionKey?: string;

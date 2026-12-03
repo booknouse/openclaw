@@ -13,13 +13,94 @@ import {
 
 // Keep a conservative input budget to absorb tokenizer variance and provider framing overhead.
 const CONTEXT_INPUT_HEADROOM_RATIO = 0.75;
+// When compaction triggers, batch-free historical tool results down to this fraction of budget
+// so subsequent tool steps preserve prompt cache stability instead of mutating the prefix every step.
+const CONTEXT_COMPACTION_TARGET_RATIO = 0.75;
 const SINGLE_TOOL_RESULT_CONTEXT_SHARE = 0.5;
+const MAX_STICKY_WATERMARKS = 1_024;
 
 export const CONTEXT_LIMIT_TRUNCATION_NOTICE = "[truncated: output exceeded context limit]";
 const CONTEXT_LIMIT_TRUNCATION_SUFFIX = `\n${CONTEXT_LIMIT_TRUNCATION_NOTICE}`;
 
 export const PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER =
   "[compacted: tool output removed to free context]";
+
+const COMPACTED_PLACEHOLDER_ESTIMATED_CHARS = Math.max(
+  PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER.length,
+  Math.ceil(
+    PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER.length *
+      (CHARS_PER_TOKEN_ESTIMATE / TOOL_RESULT_CHARS_PER_TOKEN_ESTIMATE),
+  ),
+);
+
+const stickyCompactionWatermarks = new Map<string, string>();
+
+function getStickyCompactionWatermark(key?: string): string | undefined {
+  if (!key) {
+    return undefined;
+  }
+  const value = stickyCompactionWatermarks.get(key);
+  if (value !== undefined) {
+    stickyCompactionWatermarks.delete(key);
+    stickyCompactionWatermarks.set(key, value);
+  }
+  return value;
+}
+
+function setStickyCompactionWatermark(
+  key: string | undefined,
+  toolResultId: string | undefined,
+): void {
+  if (!key || !toolResultId) {
+    return;
+  }
+  stickyCompactionWatermarks.delete(key);
+  stickyCompactionWatermarks.set(key, toolResultId);
+  while (stickyCompactionWatermarks.size > MAX_STICKY_WATERMARKS) {
+    const oldestKey = stickyCompactionWatermarks.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    stickyCompactionWatermarks.delete(oldestKey);
+  }
+}
+
+export function clearToolResultContextGuardWatermark(stickyCacheKey?: string): void {
+  if (stickyCacheKey === undefined) {
+    stickyCompactionWatermarks.clear();
+    return;
+  }
+  stickyCompactionWatermarks.delete(stickyCacheKey);
+}
+
+function getToolResultId(msg: AgentMessage): string | undefined {
+  if (!isToolResultMessage(msg)) {
+    return undefined;
+  }
+  const record = msg as unknown as { toolCallId?: unknown; tool_call_id?: unknown };
+  const raw =
+    typeof record.toolCallId === "string"
+      ? record.toolCallId
+      : typeof record.tool_call_id === "string"
+        ? record.tool_call_id
+        : "";
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveProtectedStartIndex(messages: AgentMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      return i + 1;
+    }
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isToolResultMessage(messages[i])) {
+      return i;
+    }
+  }
+  return messages.length;
+}
 
 type GuardableTransformContext = (
   messages: AgentMessage[],
@@ -91,38 +172,102 @@ function truncateToolResultToChars(
   return replaceToolResultText(msg, truncatedText);
 }
 
+function compactSingleToolResultInPlace(
+  msg: AgentMessage,
+  cache: MessageCharEstimateCache,
+): number {
+  if (!isToolResultMessage(msg)) {
+    return 0;
+  }
+
+  const before = estimateMessageCharsCached(msg, cache);
+  if (before <= COMPACTED_PLACEHOLDER_ESTIMATED_CHARS) {
+    return 0;
+  }
+
+  const compacted = replaceToolResultText(msg, PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER);
+  applyMessageMutationInPlace(msg, compacted, cache);
+  const after = estimateMessageCharsCached(msg, cache);
+  return after < before ? before - after : 0;
+}
+
 function compactExistingToolResultsInPlace(params: {
   messages: AgentMessage[];
-  charsNeeded: number;
+  currentChars: number;
+  contextBudgetChars: number;
+  compactionTargetChars: number;
+  stickyCacheKey?: string;
   cache: MessageCharEstimateCache;
 }): number {
-  const { messages, charsNeeded, cache } = params;
-  if (charsNeeded <= 0) {
+  const { messages, contextBudgetChars, compactionTargetChars, stickyCacheKey, cache } = params;
+  let remainingChars = params.currentChars;
+  if (remainingChars <= contextBudgetChars) {
     return 0;
   }
 
   let reduced = 0;
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!isToolResultMessage(msg)) {
-      continue;
-    }
+  const protectedStartIndex = resolveProtectedStartIndex(messages);
 
-    const before = estimateMessageCharsCached(msg, cache);
-    if (before <= PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER.length) {
-      continue;
+  // Replay the session's prior compaction cut-point first so cross-turn reloads from disk
+  // keep a byte-identical prompt prefix whenever the prior cut-point still fits budget.
+  const priorWatermark = getStickyCompactionWatermark(stickyCacheKey);
+  if (priorWatermark) {
+    let watermarkIndex = -1;
+    for (let i = 0; i < protectedStartIndex; i++) {
+      if (getToolResultId(messages[i]) === priorWatermark) {
+        watermarkIndex = i;
+        break;
+      }
     }
-
-    const compacted = replaceToolResultText(msg, PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER);
-    applyMessageMutationInPlace(msg, compacted, cache);
-    const after = estimateMessageCharsCached(msg, cache);
-    if (after >= before) {
-      continue;
+    if (watermarkIndex >= 0) {
+      for (let i = 0; i <= watermarkIndex; i++) {
+        const freed = compactSingleToolResultInPlace(messages[i], cache);
+        if (freed > 0) {
+          reduced += freed;
+          remainingChars -= freed;
+        }
+      }
+      if (remainingChars <= contextBudgetChars) {
+        return reduced;
+      }
+    } else {
+      clearToolResultContextGuardWatermark(stickyCacheKey);
     }
+  }
 
-    reduced += before - after;
-    if (reduced >= charsNeeded) {
+  // Batch-compact historical tool results oldest-first down to compactionTargetChars
+  // so subsequent tool steps stay under budget without mutating the prompt prefix every step.
+  let lastHistoricalCompactedId: string | undefined;
+  for (let i = 0; i < protectedStartIndex; i++) {
+    if (remainingChars <= compactionTargetChars) {
       break;
+    }
+    const msg = messages[i];
+    const freed = compactSingleToolResultInPlace(msg, cache);
+    if (freed > 0) {
+      reduced += freed;
+      remainingChars -= freed;
+      const id = getToolResultId(msg);
+      if (id) {
+        lastHistoricalCompactedId = id;
+      }
+    }
+  }
+
+  if (lastHistoricalCompactedId) {
+    setStickyCompactionWatermark(stickyCacheKey, lastHistoricalCompactedId);
+  }
+
+  // Protect the latest step's tool outputs from extra hysteresis compaction; only compact them
+  // when strictly required to stay under the hard context budget.
+  for (let i = protectedStartIndex; i < messages.length; i++) {
+    if (remainingChars <= contextBudgetChars) {
+      break;
+    }
+    const freed = compactSingleToolResultInPlace(messages[i], cache);
+    if (freed > 0) {
+      reduced += freed;
+      remainingChars -= freed;
     }
   }
 
@@ -154,9 +299,17 @@ function applyMessageMutationInPlace(
 function enforceToolResultContextBudgetInPlace(params: {
   messages: AgentMessage[];
   contextBudgetChars: number;
+  compactionTargetChars: number;
   maxSingleToolResultChars: number;
+  stickyCacheKey?: string;
 }): void {
-  const { messages, contextBudgetChars, maxSingleToolResultChars } = params;
+  const {
+    messages,
+    contextBudgetChars,
+    compactionTargetChars,
+    maxSingleToolResultChars,
+    stickyCacheKey,
+  } = params;
   const estimateCache = createMessageCharEstimateCache();
 
   // Ensure each tool result has an upper bound before considering total context usage.
@@ -168,15 +321,18 @@ function enforceToolResultContextBudgetInPlace(params: {
     applyMessageMutationInPlace(message, truncated, estimateCache);
   }
 
-  let currentChars = estimateContextChars(messages, estimateCache);
+  const currentChars = estimateContextChars(messages, estimateCache);
   if (currentChars <= contextBudgetChars) {
     return;
   }
 
-  // Compact oldest tool outputs first until the context is back under budget.
+  // Compact oldest tool outputs first with hysteresis headroom until back safely under budget.
   compactExistingToolResultsInPlace({
     messages,
-    charsNeeded: currentChars - contextBudgetChars,
+    currentChars,
+    contextBudgetChars,
+    compactionTargetChars,
+    stickyCacheKey,
     cache: estimateCache,
   });
 }
@@ -184,11 +340,16 @@ function enforceToolResultContextBudgetInPlace(params: {
 export function installToolResultContextGuard(params: {
   agent: GuardableAgent;
   contextWindowTokens: number;
+  stickyCacheKey?: string;
 }): () => void {
   const contextWindowTokens = Math.max(1, Math.floor(params.contextWindowTokens));
   const contextBudgetChars = Math.max(
     1_024,
     Math.floor(contextWindowTokens * CHARS_PER_TOKEN_ESTIMATE * CONTEXT_INPUT_HEADROOM_RATIO),
+  );
+  const compactionTargetChars = Math.max(
+    1_024,
+    Math.floor(contextBudgetChars * CONTEXT_COMPACTION_TARGET_RATIO),
   );
   const maxSingleToolResultChars = Math.max(
     1_024,
@@ -196,6 +357,7 @@ export function installToolResultContextGuard(params: {
       contextWindowTokens * TOOL_RESULT_CHARS_PER_TOKEN_ESTIMATE * SINGLE_TOOL_RESULT_CONTEXT_SHARE,
     ),
   );
+  const stickyCacheKey = params.stickyCacheKey?.trim() || undefined;
 
   // Agent.transformContext is private in pi-coding-agent, so access it via a
   // narrow runtime view to keep callsites type-safe while preserving behavior.
@@ -211,7 +373,9 @@ export function installToolResultContextGuard(params: {
     enforceToolResultContextBudgetInPlace({
       messages: contextMessages,
       contextBudgetChars,
+      compactionTargetChars,
       maxSingleToolResultChars,
+      stickyCacheKey,
     });
 
     return contextMessages;

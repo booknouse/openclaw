@@ -973,4 +973,44 @@ describe("agent event handler", () => {
     expect(h.chatRunState.registry.peek("run-cost-abort")).toBeUndefined();
     expect(h.agentRunSeq.has("run-cost-abort")).toBe(false);
   });
+
+  it("preserves timeout stopReason when broadcasting aborted chat events on run timeout", () => {
+    const h = createHarness();
+    h.chatRunState.registry.add("run-timeout-abort", {
+      sessionKey: "session-timeout-abort",
+      clientRunId: "client-timeout-abort",
+    });
+
+    h.handler({
+      runId: "run-timeout-abort",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "正在本地修改布局", delta: "正在本地修改布局" },
+    });
+    h.handler({
+      runId: "run-timeout-abort",
+      seq: 2,
+      stream: "lifecycle",
+      ts: Date.now(),
+      data: { phase: "end", aborted: true, stopReason: "timeout", endedAt: Date.now() },
+    });
+
+    const aborted = chatBroadcastCalls(h.broadcast).filter(
+      ([, payload]) => payload.state === "aborted",
+    );
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0][1]).toMatchObject({
+      runId: "client-timeout-abort",
+      sessionKey: "session-timeout-abort",
+      state: "aborted",
+      stopReason: "timeout",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "正在本地修改布局" }],
+      },
+    });
+    expect(h.chatRunState.registry.peek("run-timeout-abort")).toBeUndefined();
+    expect(h.agentRunSeq.has("run-timeout-abort")).toBe(false);
+  });
 });

@@ -153,35 +153,187 @@ function createStreamFnWithExtraParams(
   return wrappedStreamFn;
 }
 
+const DEFAULT_TOOL_LOOP_STEP_DOWN_EFFORT = "high";
+const DEFAULT_TOOL_LOOP_STEP_DOWN_AFTER_STEPS = 4;
+const DEFAULT_TOOL_LOOP_STEP_DOWN_ELAPSED_RATIO = 0.4;
+
+type ReasoningEffortStepDownPolicy = {
+  targetEffort: string;
+  afterToolSteps: number;
+  afterElapsedRatio: number;
+};
+
+export type DeclaredReasoningEffortRuntimeOptions = {
+  extraParams?: Record<string, unknown>;
+  timeoutMs?: number;
+  now?: () => number;
+};
+
+function isToolContinuationContext(context: unknown): boolean {
+  if (!context || typeof context !== "object") {
+    return false;
+  }
+  const messages = (context as { messages?: unknown }).messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return false;
+  }
+  const last = messages[messages.length - 1];
+  if (!last || typeof last !== "object") {
+    return false;
+  }
+  const role = (last as { role?: unknown }).role;
+  return role === "toolResult" || role === "tool";
+}
+
+function resolveToolLoopStepDownPolicy(params: {
+  requestedEffort: string;
+  declared: readonly string[];
+  extraParams?: Record<string, unknown>;
+}): ReasoningEffortStepDownPolicy | undefined {
+  const { requestedEffort, declared, extraParams } = params;
+  const rawTarget = resolveAliasedParamValue(
+    [extraParams],
+    "toolLoopReasoningEffort",
+    "tool_loop_reasoning_effort",
+  );
+
+  if (rawTarget === false || rawTarget === null) {
+    return undefined;
+  }
+
+  let targetEffort: string | undefined;
+  if (typeof rawTarget === "string") {
+    const normalized = rawTarget.trim().toLowerCase();
+    if (!normalized || normalized === "off" || normalized === "none" || normalized === "false") {
+      return undefined;
+    }
+    targetEffort = normalized;
+  } else if (rawTarget !== undefined) {
+    log.warn(`ignoring invalid toolLoopReasoningEffort param: ${typeof rawTarget}`);
+  } else if (requestedEffort === "max") {
+    targetEffort = DEFAULT_TOOL_LOOP_STEP_DOWN_EFFORT;
+  }
+
+  if (!targetEffort || targetEffort === requestedEffort || !declared.includes(targetEffort)) {
+    return undefined;
+  }
+
+  const rawAfterSteps = resolveAliasedParamValue(
+    [extraParams],
+    "toolLoopReasoningAfterSteps",
+    "tool_loop_reasoning_after_steps",
+  );
+  let afterToolSteps = DEFAULT_TOOL_LOOP_STEP_DOWN_AFTER_STEPS;
+  if (typeof rawAfterSteps === "number" && Number.isFinite(rawAfterSteps) && rawAfterSteps >= 1) {
+    afterToolSteps = Math.floor(rawAfterSteps);
+  } else if (rawAfterSteps !== undefined) {
+    log.warn(
+      `ignoring invalid toolLoopReasoningAfterSteps param: ${JSON.stringify(rawAfterSteps)}`,
+    );
+  }
+
+  const rawElapsedRatio = resolveAliasedParamValue(
+    [extraParams],
+    "toolLoopReasoningAfterElapsedRatio",
+    "tool_loop_reasoning_after_elapsed_ratio",
+  );
+  let afterElapsedRatio = DEFAULT_TOOL_LOOP_STEP_DOWN_ELAPSED_RATIO;
+  if (
+    typeof rawElapsedRatio === "number" &&
+    Number.isFinite(rawElapsedRatio) &&
+    rawElapsedRatio > 0 &&
+    rawElapsedRatio <= 1
+  ) {
+    afterElapsedRatio = rawElapsedRatio;
+  } else if (rawElapsedRatio !== undefined) {
+    log.warn(
+      `ignoring invalid toolLoopReasoningAfterElapsedRatio param: ${JSON.stringify(rawElapsedRatio)}`,
+    );
+  }
+
+  return {
+    targetEffort,
+    afterToolSteps,
+    afterElapsedRatio,
+  };
+}
+
 export function createDeclaredReasoningEffortWrapper(
   underlying: StreamFn,
   cfg: OpenClawConfig | undefined,
   provider: string,
   modelId: string,
   thinkingLevel: ThinkLevel | undefined,
+  runtimeOptions?: DeclaredReasoningEffortRuntimeOptions,
 ): StreamFn {
   const declared = resolveConfiguredReasoningEfforts(provider, modelId, cfg);
   if (!declared?.length || !thinkingLevel) {
     return underlying;
   }
-  const effort = thinkingLevel === "off" ? "none" : thinkingLevel;
+  const requestedEffort = thinkingLevel === "off" ? "none" : thinkingLevel;
+  const stepDownPolicy = resolveToolLoopStepDownPolicy({
+    requestedEffort,
+    declared,
+    extraParams: runtimeOptions?.extraParams,
+  });
+  const timeoutMs =
+    typeof runtimeOptions?.timeoutMs === "number" &&
+    Number.isFinite(runtimeOptions.timeoutMs) &&
+    runtimeOptions.timeoutMs > 0
+      ? runtimeOptions.timeoutMs
+      : undefined;
+  const now = runtimeOptions?.now ?? Date.now;
+
+  let firstCallAtMs: number | undefined;
+  let toolContinuationSteps = 0;
+  let steppedDown = false;
+
   return (model, context, options) => {
     // A wrapper is scoped to this resolved model, never to an unrelated fallback.
     if (model.provider !== provider || model.id !== modelId) {
       return underlying(model, context, options);
     }
-    if (!declared.includes(effort)) {
-      throw new Error(`Reasoning effort "${effort}" is not supported for ${provider}/${modelId}`);
+    if (!declared.includes(requestedEffort)) {
+      throw new Error(
+        `Reasoning effort "${requestedEffort}" is not supported for ${provider}/${modelId}`,
+      );
     }
+
+    const currentMs = now();
+    if (firstCallAtMs === undefined) {
+      firstCallAtMs = currentMs;
+    }
+
+    let effectiveEffort = requestedEffort;
+    if (stepDownPolicy) {
+      if (steppedDown) {
+        effectiveEffort = stepDownPolicy.targetEffort;
+      } else if (isToolContinuationContext(context)) {
+        toolContinuationSteps += 1;
+        const elapsedMs = Math.max(0, currentMs - firstCallAtMs);
+        const stepThresholdHit = toolContinuationSteps >= stepDownPolicy.afterToolSteps;
+        const elapsedThresholdHit =
+          timeoutMs !== undefined && elapsedMs >= timeoutMs * stepDownPolicy.afterElapsedRatio;
+        if (stepThresholdHit || elapsedThresholdHit) {
+          steppedDown = true;
+          effectiveEffort = stepDownPolicy.targetEffort;
+          const reason = stepThresholdHit ? "tool_steps" : "elapsed_budget";
+          log.info(
+            `reasoning effort stepped down for tool loop: provider=${provider} model=${modelId} from=${requestedEffort} to=${effectiveEffort} toolStep=${toolContinuationSteps} elapsedMs=${Math.round(elapsedMs)} reason=${reason}`,
+          );
+        }
+      }
+    }
+
     return streamWithPayloadPatch(underlying, model, context, options, (payload) => {
       if (model.api === "openai-responses") {
         const reasoning =
           payload.reasoning && typeof payload.reasoning === "object"
             ? (payload.reasoning as Record<string, unknown>)
             : {};
-        payload.reasoning = { ...reasoning, effort };
+        payload.reasoning = { ...reasoning, effort: effectiveEffort };
       } else if (model.api === "openai-completions") {
-        payload.reasoning_effort = effort;
+        payload.reasoning_effort = effectiveEffort;
       }
     });
   };
@@ -370,6 +522,7 @@ export function applyExtraParamsToAgent(
   extraParamsOverride?: Record<string, unknown>,
   thinkingLevel?: ThinkLevel,
   agentId?: string,
+  runtimeContext?: { timeoutMs?: number; now?: () => number },
 ): void {
   const resolvedExtraParams = resolveExtraParams({
     cfg,
@@ -523,5 +676,10 @@ export function applyExtraParamsToAgent(
     provider,
     modelId,
     thinkingLevel,
+    {
+      extraParams: merged,
+      timeoutMs: runtimeContext?.timeoutMs,
+      now: runtimeContext?.now,
+    },
   );
 }

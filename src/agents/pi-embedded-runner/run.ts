@@ -69,6 +69,7 @@ import { resolveModel } from "./model.js";
 import { runWithOverflowRecovery } from "./overflow-recovery.js";
 import { runEmbeddedAttempt } from "./run/attempt.js";
 import { createFailoverDecisionLogger } from "./run/failover-observation.js";
+import { resolveIncompleteToolUseTurnNotice } from "./run/incomplete-turn.js";
 import type { RunEmbeddedPiAgentParams } from "./run/params.js";
 import { buildEmbeddedRunPayloads } from "./run/payloads.js";
 import {
@@ -1729,6 +1730,15 @@ async function runEmbeddedPiAgentInner(
           });
           if (attempt.compactionFailure) {
             payloads.push({ text: attempt.compactionFailure.message, isError: true });
+          }
+
+          const incompleteToolUseNotice = resolveIncompleteToolUseTurnNotice({
+            aborted,
+            timedOut,
+            attempt,
+          });
+          if (incompleteToolUseNotice) {
+            payloads.push({ text: incompleteToolUseNotice, isError: true });
           }
 
           // Timeout aborts can leave the run without any assistant payloads.

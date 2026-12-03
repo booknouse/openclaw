@@ -2,6 +2,20 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.28
+
+### Changes
+
+- Agents/timeouts: add two-tier run timeout (`agents.defaults.maxTimeoutSeconds`, default 30m hard ceiling with 5m progress extensions from `timeoutSeconds`) plus single-call LLM idle timeout (`agents.defaults.llmIdleTimeoutSeconds`, default 360s high/max/xhigh or 180s otherwise), align session write lock hold/stale limits to the hard cap, and inject a tail soft wrap-up notice 3 minutes before the hard limit.
+- Agents/thinking: step down `max` / `xhigh` reasoning effort one-way to `high` after deep tool-call loops to avoid prolonged silent thinking stalls late in a turn.
+- Agents/cache: add prompt cache break observability (`cacheRead` drop tracking and reason classification in cache-trace and warn logs).
+
+### Fixes
+
+- Agents/context-guard: prevent tool-result context guard cache thrashing by skipping redundant truncation when inputs fit and improving harness character estimation (including tool calls, thinking blocks, and non-ASCII weights).
+- Agents/loops: escalate sustained generic no-progress tool-call loops to a critical stop so stuck runs terminate instead of burning the full run budget.
+- Agents/abort: propagate `stopReason: "timeout"` end-to-end on timed-out embedded runs and detect incomplete `toolUse` turns with pre-tool text before returning a silent truncated turn.
+
 ## 2026.3.13-cortex.27
 
 ### Fixes

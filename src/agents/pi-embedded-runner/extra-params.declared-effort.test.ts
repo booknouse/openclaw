@@ -100,4 +100,151 @@ describe("declared reasoning effort transport", () => {
       'Reasoning effort "max" is not supported',
     );
   });
+
+  it("steps down max effort one-way to high on the 4th tool continuation and never flips back", () => {
+    const observedEfforts: Array<unknown> = [];
+    const base: StreamFn = (m, _context, options) => {
+      const payload: Record<string, unknown> = {};
+      options?.onPayload?.(payload, m);
+      observedEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
+      return {} as ReturnType<StreamFn>;
+    };
+    const agent = { streamFn: base };
+    applyExtraParamsToAgent(agent, config(), "ddww", model.id, undefined, "max", undefined, {
+      timeoutMs: 900_000,
+      now: () => 1_000,
+    });
+
+    const userContext = { messages: [{ role: "user" as const, content: "plan", timestamp: 1 }] };
+    const toolContext = {
+      messages: [
+        { role: "user" as const, content: "plan", timestamp: 1 },
+        {
+          role: "toolResult" as const,
+          toolCallId: "call_1",
+          toolName: "exec",
+          content: [{ type: "text" as const, text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ],
+    };
+
+    // Initial user prompt + first 3 tool continuations keep max.
+    void agent.streamFn(model, userContext);
+    void agent.streamFn(model, toolContext);
+    void agent.streamFn(model, toolContext);
+    void agent.streamFn(model, toolContext);
+    // 4th tool continuation steps down to high and stays latched even if a user message follows.
+    void agent.streamFn(model, toolContext);
+    void agent.streamFn(model, toolContext);
+    void agent.streamFn(model, userContext);
+
+    expect(observedEfforts).toEqual(["max", "max", "max", "max", "high", "high", "high"]);
+  });
+
+  it("steps down max effort early when elapsed time reaches 40% of run timeout budget", () => {
+    const observedEfforts: Array<unknown> = [];
+    const base: StreamFn = (m, _context, options) => {
+      const payload: Record<string, unknown> = {};
+      options?.onPayload?.(payload, m);
+      observedEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
+      return {} as ReturnType<StreamFn>;
+    };
+    let clockMs = 10_000;
+    const agent = { streamFn: base };
+    applyExtraParamsToAgent(agent, config(), "ddww", model.id, undefined, "max", undefined, {
+      timeoutMs: 900_000,
+      now: () => clockMs,
+    });
+
+    const userContext = { messages: [{ role: "user" as const, content: "plan", timestamp: 1 }] };
+    const toolContext = {
+      messages: [
+        { role: "user" as const, content: "plan", timestamp: 1 },
+        {
+          role: "toolResult" as const,
+          toolCallId: "call_1",
+          toolName: "exec",
+          content: [{ type: "text" as const, text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ],
+    };
+
+    void agent.streamFn(model, userContext); // t=0s -> max
+    clockMs += 180_000; // t=180s (20%)
+    void agent.streamFn(model, toolContext); // toolStep 1 -> max
+    clockMs += 180_000; // t=360s (40% of 900s!)
+    void agent.streamFn(model, toolContext); // toolStep 2, elapsed budget hit -> high!
+    clockMs += 20_000;
+    void agent.streamFn(model, toolContext); // stays latched at high
+
+    expect(observedEfforts).toEqual(["max", "max", "high", "high"]);
+  });
+
+  it("keeps high effort unchanged across tool continuations and respects explicit opt-out", () => {
+    const toolContext = {
+      messages: [
+        { role: "user" as const, content: "go", timestamp: 1 },
+        {
+          role: "toolResult" as const,
+          toolCallId: "call_1",
+          toolName: "exec",
+          content: [{ type: "text" as const, text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ],
+    };
+
+    // high level should never step down by default.
+    const highEfforts: Array<unknown> = [];
+    const highAgent = {
+      streamFn: ((m, _context, options) => {
+        const payload: Record<string, unknown> = {};
+        options?.onPayload?.(payload, m);
+        highEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
+        return {} as ReturnType<StreamFn>;
+      }) as StreamFn,
+    };
+    applyExtraParamsToAgent(highAgent, config(), "ddww", model.id, undefined, "high", undefined, {
+      timeoutMs: 900_000,
+      now: () => 999_999,
+    });
+    for (let i = 0; i < 6; i++) {
+      void highAgent.streamFn(model, toolContext);
+    }
+    expect(highEfforts).toEqual(["high", "high", "high", "high", "high", "high"]);
+
+    // Explicit opt-out via model params disables step-down for max.
+    const optOutCfg = config();
+    optOutCfg.agents = {
+      defaults: {
+        models: {
+          [`ddww/${model.id}`]: {
+            params: { toolLoopReasoningEffort: false },
+          },
+        },
+      },
+    };
+    const optOutEfforts: Array<unknown> = [];
+    const optOutAgent = {
+      streamFn: ((m, _context, options) => {
+        const payload: Record<string, unknown> = {};
+        options?.onPayload?.(payload, m);
+        optOutEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
+        return {} as ReturnType<StreamFn>;
+      }) as StreamFn,
+    };
+    applyExtraParamsToAgent(optOutAgent, optOutCfg, "ddww", model.id, undefined, "max", undefined, {
+      timeoutMs: 900_000,
+      now: () => 999_999,
+    });
+    for (let i = 0; i < 6; i++) {
+      void optOutAgent.streamFn(model, toolContext);
+    }
+    expect(optOutEfforts).toEqual(["max", "max", "max", "max", "max", "max"]);
+  });
 });

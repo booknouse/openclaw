@@ -4,10 +4,43 @@ export const CHARS_PER_TOKEN_ESTIMATE = 4;
 export const TOOL_RESULT_CHARS_PER_TOKEN_ESTIMATE = 2;
 const IMAGE_CHAR_ESTIMATE = 8_000;
 
+// Mirrors @mariozechner/pi-coding-agent message render wrappers (unexported from package root).
+const COMPACTION_SUMMARY_PREFIX =
+  "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+const BRANCH_SUMMARY_PREFIX =
+  "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const BRANCH_SUMMARY_SUFFIX = "</summary>";
+
 export type MessageCharEstimateCache = WeakMap<AgentMessage, number>;
 
 function isTextBlock(block: unknown): block is { type: "text"; text: string } {
-  return !!block && typeof block === "object" && (block as { type?: unknown }).type === "text";
+  return (
+    !!block &&
+    typeof block === "object" &&
+    (block as { type?: unknown }).type === "text" &&
+    typeof (block as { text?: unknown }).text === "string"
+  );
+}
+
+function estimateBashExecutionChars(record: Record<string, unknown>): number {
+  const command = typeof record.command === "string" ? record.command : "";
+  const output = typeof record.output === "string" ? record.output : "";
+  let text = `Ran \`${command}\`\n`;
+  text += output ? `\`\`\`\n${output}\n\`\`\`` : "(no output)";
+  if (record.cancelled === true) {
+    text += "\n\n(command cancelled)";
+  } else if (typeof record.exitCode === "number" && record.exitCode !== 0) {
+    text += `\n\nCommand exited with code ${record.exitCode}`;
+  }
+  if (
+    record.truncated === true &&
+    typeof record.fullOutputPath === "string" &&
+    record.fullOutputPath
+  ) {
+    text += `\n\n[Output truncated. Full output: ${record.fullOutputPath}]`;
+  }
+  return text.length;
 }
 
 function isImageBlock(block: unknown): boolean {
@@ -121,13 +154,41 @@ function estimateMessageChars(msg: AgentMessage): number {
 
   if (isToolResultMessage(msg)) {
     const content = getToolResultContent(msg);
-    let chars = estimateContentBlockChars(content);
-    const details = (msg as { details?: unknown }).details;
-    chars += estimateUnknownChars(details);
+    const chars = estimateContentBlockChars(content);
     const weightedChars = Math.ceil(
       chars * (CHARS_PER_TOKEN_ESTIMATE / TOOL_RESULT_CHARS_PER_TOKEN_ESTIMATE),
     );
     return Math.max(chars, weightedChars);
+  }
+
+  const record = msg as unknown as Record<string, unknown>;
+
+  if (record.role === "bashExecution") {
+    if (record.excludeFromContext === true) {
+      return 0;
+    }
+    return estimateBashExecutionChars(record);
+  }
+
+  if (record.role === "branchSummary") {
+    const summary = typeof record.summary === "string" ? record.summary : "";
+    return (BRANCH_SUMMARY_PREFIX + summary + BRANCH_SUMMARY_SUFFIX).length;
+  }
+
+  if (record.role === "compactionSummary") {
+    const summary = typeof record.summary === "string" ? record.summary : "";
+    return (COMPACTION_SUMMARY_PREFIX + summary + COMPACTION_SUMMARY_SUFFIX).length;
+  }
+
+  if (record.role === "custom") {
+    const content = record.content;
+    if (typeof content === "string") {
+      return content.length;
+    }
+    if (Array.isArray(content)) {
+      return estimateContentBlockChars(content);
+    }
+    return 0;
   }
 
   return 256;
