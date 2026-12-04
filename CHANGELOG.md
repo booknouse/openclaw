@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.33
+
+### Fixes
+
+- Agents/subagents: prefer steering/queueing completion announces first for active internal/webchat requester sessions (when no external channel delivery target is configured) instead of blocking behind the parent session lane with a direct `agent` RPC.
+- Agents/subagents: disable `gateway timeout` retries for all `expectsCompletionMessage` direct announces, skip `queue-fallback` when a direct announce hits `gateway timeout`, and track in-flight timed-out announce idempotency keys so retries cannot double-deliver via steer.
+- Gateway/dedupe: keep in-flight `status: "accepted"` dedupe entries alive for up to 60 minutes (and prioritize evicting terminal entries first on cap overflow) so long-running parent sessions cannot let queued `agent` retries bypass the 5-minute `DEDUPE_TTL_MS`.
+
 ## 2026.3.13-cortex.32
 
 ### Fixes

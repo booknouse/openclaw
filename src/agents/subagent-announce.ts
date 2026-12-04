@@ -59,6 +59,50 @@ const FAST_TEST_RETRY_INTERVAL_MS = 8;
 const DEFAULT_SUBAGENT_ANNOUNCE_TIMEOUT_MS = 90_000;
 const MAX_TIMER_SAFE_TIMEOUT_MS = 2_147_000_000;
 const GATEWAY_TIMEOUT_PATTERN = /gateway timeout/i;
+const IN_FLIGHT_DIRECT_ANNOUNCE_TTL_MS = 60 * 60_000;
+const IN_FLIGHT_DIRECT_ANNOUNCE_MAX = 2_000;
+const IN_FLIGHT_DIRECT_ANNOUNCE_IDS = new Map<string, number>();
+
+function pruneInFlightDirectAnnounceIds(now = Date.now()) {
+  for (const [key, recordedAt] of IN_FLIGHT_DIRECT_ANNOUNCE_IDS) {
+    if (now - recordedAt > IN_FLIGHT_DIRECT_ANNOUNCE_TTL_MS) {
+      IN_FLIGHT_DIRECT_ANNOUNCE_IDS.delete(key);
+    }
+  }
+  if (IN_FLIGHT_DIRECT_ANNOUNCE_IDS.size > IN_FLIGHT_DIRECT_ANNOUNCE_MAX) {
+    const excess = IN_FLIGHT_DIRECT_ANNOUNCE_IDS.size - IN_FLIGHT_DIRECT_ANNOUNCE_MAX;
+    let removed = 0;
+    for (const key of IN_FLIGHT_DIRECT_ANNOUNCE_IDS.keys()) {
+      IN_FLIGHT_DIRECT_ANNOUNCE_IDS.delete(key);
+      removed += 1;
+      if (removed >= excess) {
+        break;
+      }
+    }
+  }
+}
+
+function hasInFlightDirectAnnounce(directIdempotencyKey: string): boolean {
+  const recordedAt = IN_FLIGHT_DIRECT_ANNOUNCE_IDS.get(directIdempotencyKey);
+  if (recordedAt === undefined) {
+    return false;
+  }
+  if (Date.now() - recordedAt > IN_FLIGHT_DIRECT_ANNOUNCE_TTL_MS) {
+    IN_FLIGHT_DIRECT_ANNOUNCE_IDS.delete(directIdempotencyKey);
+    return false;
+  }
+  return true;
+}
+
+function markDirectAnnounceTimedOut(directIdempotencyKey: string) {
+  const now = Date.now();
+  pruneInFlightDirectAnnounceIds(now);
+  IN_FLIGHT_DIRECT_ANNOUNCE_IDS.set(directIdempotencyKey, now);
+}
+
+function clearInFlightDirectAnnounce(directIdempotencyKey: string) {
+  IN_FLIGHT_DIRECT_ANNOUNCE_IDS.delete(directIdempotencyKey);
+}
 let subagentRegistryRuntimePromise: Promise<
   typeof import("./subagent-registry-runtime.js")
 > | null = null;
@@ -742,6 +786,36 @@ async function maybeQueueSubagentAnnounce(params: {
   return "none";
 }
 
+function resolveDirectAnnounceDeliveryTarget(params: {
+  expectsCompletionMessage: boolean;
+  completionDirectOrigin?: DeliveryContext;
+  directOrigin?: DeliveryContext;
+  requesterIsSubagent: boolean;
+}) {
+  const completionDirectOrigin = normalizeDeliveryContext(params.completionDirectOrigin);
+  const directOrigin = normalizeDeliveryContext(params.directOrigin);
+  const effectiveDirectOrigin =
+    params.expectsCompletionMessage && completionDirectOrigin
+      ? completionDirectOrigin
+      : directOrigin;
+  const directChannelRaw =
+    typeof effectiveDirectOrigin?.channel === "string" ? effectiveDirectOrigin.channel.trim() : "";
+  const directChannel =
+    directChannelRaw && isDeliverableMessageChannel(directChannelRaw) ? directChannelRaw : "";
+  const directTo =
+    typeof effectiveDirectOrigin?.to === "string" ? effectiveDirectOrigin.to.trim() : "";
+  const hasDeliverableDirectTarget =
+    !params.requesterIsSubagent && Boolean(directChannel) && Boolean(directTo);
+  const shouldDeliverExternally =
+    !params.requesterIsSubagent && (!params.expectsCompletionMessage || hasDeliverableDirectTarget);
+  return {
+    effectiveDirectOrigin,
+    directChannel,
+    directTo,
+    shouldDeliverExternally,
+  };
+}
+
 async function sendSubagentAnnounceDirectly(params: {
   targetRequesterSessionKey: string;
   triggerMessage: string;
@@ -770,25 +844,13 @@ async function sendSubagentAnnounceDirectly(params: {
     params.targetRequesterSessionKey,
   );
   try {
-    const completionDirectOrigin = normalizeDeliveryContext(params.completionDirectOrigin);
-    const directOrigin = normalizeDeliveryContext(params.directOrigin);
-    const effectiveDirectOrigin =
-      params.expectsCompletionMessage && completionDirectOrigin
-        ? completionDirectOrigin
-        : directOrigin;
-    const directChannelRaw =
-      typeof effectiveDirectOrigin?.channel === "string"
-        ? effectiveDirectOrigin.channel.trim()
-        : "";
-    const directChannel =
-      directChannelRaw && isDeliverableMessageChannel(directChannelRaw) ? directChannelRaw : "";
-    const directTo =
-      typeof effectiveDirectOrigin?.to === "string" ? effectiveDirectOrigin.to.trim() : "";
-    const hasDeliverableDirectTarget =
-      !params.requesterIsSubagent && Boolean(directChannel) && Boolean(directTo);
-    const shouldDeliverExternally =
-      !params.requesterIsSubagent &&
-      (!params.expectsCompletionMessage || hasDeliverableDirectTarget);
+    const { effectiveDirectOrigin, directChannel, directTo, shouldDeliverExternally } =
+      resolveDirectAnnounceDeliveryTarget({
+        expectsCompletionMessage: params.expectsCompletionMessage,
+        completionDirectOrigin: params.completionDirectOrigin,
+        directOrigin: params.directOrigin,
+        requesterIsSubagent: params.requesterIsSubagent,
+      });
 
     const threadId =
       effectiveDirectOrigin?.threadId != null && effectiveDirectOrigin.threadId !== ""
@@ -804,7 +866,7 @@ async function sendSubagentAnnounceDirectly(params: {
       operation: params.expectsCompletionMessage
         ? "completion direct announce agent call"
         : "direct announce agent call",
-      noRetryOnGatewayTimeout: params.expectsCompletionMessage && shouldDeliverExternally,
+      noRetryOnGatewayTimeout: params.expectsCompletionMessage,
       signal: params.signal,
       run: async () =>
         await callGateway({
@@ -832,15 +894,21 @@ async function sendSubagentAnnounceDirectly(params: {
         }),
     });
 
+    clearInFlightDirectAnnounce(params.directIdempotencyKey);
     return {
       delivered: true,
       path: "direct",
     };
   } catch (err) {
+    const gatewayTimedOut = isGatewayTimeoutError(err);
+    if (gatewayTimedOut) {
+      markDirectAnnounceTimedOut(params.directIdempotencyKey);
+    }
     return {
       delivered: false,
       path: "direct",
       error: summarizeDeliveryError(err),
+      ...(gatewayTimedOut ? { gatewayTimedOut: true } : {}),
     };
   }
 }
@@ -865,8 +933,28 @@ async function deliverSubagentAnnouncement(params: {
   directIdempotencyKey: string;
   signal?: AbortSignal;
 }): Promise<SubagentAnnounceDeliveryResult> {
+  const { shouldDeliverExternally } = resolveDirectAnnounceDeliveryTarget({
+    expectsCompletionMessage: params.expectsCompletionMessage,
+    completionDirectOrigin: params.completionDirectOrigin,
+    directOrigin: params.directOrigin,
+    requesterIsSubagent: params.requesterIsSubagent,
+  });
+  // For internal/webchat sessions (no external channel target), if the parent run is
+  // currently active and this announce has NOT already been accepted into the parent lane
+  // by a prior timed-out direct call, prefer steering/queueing first instead of blocking
+  // behind the parent lane and later causing duplicate delivery.
+  const preferQueueFirst =
+    params.expectsCompletionMessage &&
+    !shouldDeliverExternally &&
+    !hasInFlightDirectAnnounce(params.directIdempotencyKey) &&
+    (() => {
+      const { entry } = loadRequesterSessionEntry(params.requesterSessionKey);
+      return Boolean(entry?.sessionId && isEmbeddedPiRunActive(entry.sessionId));
+    })();
+
   return await runSubagentAnnounceDispatch({
     expectsCompletionMessage: params.expectsCompletionMessage,
+    preferQueueFirst,
     signal: params.signal,
     queue: async () =>
       await maybeQueueSubagentAnnounce({

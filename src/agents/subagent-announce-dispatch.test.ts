@@ -156,4 +156,57 @@ describe("runSubagentAnnounceDispatch", () => {
       phases: [],
     });
   });
+
+  it("prefers queue-primary when preferQueueFirst is true even in completion mode", async () => {
+    const queue = vi.fn(async () => "steered" as const);
+    const direct = vi.fn(async () => ({ delivered: true, path: "direct" as const }));
+
+    const result = await runSubagentAnnounceDispatch({
+      expectsCompletionMessage: true,
+      preferQueueFirst: true,
+      queue,
+      direct,
+    });
+
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(direct).not.toHaveBeenCalled();
+    expect(result.delivered).toBe(true);
+    expect(result.path).toBe("steered");
+    expect(result.phases).toEqual([
+      { phase: "queue-primary", delivered: true, path: "steered", error: undefined },
+    ]);
+  });
+
+  it("skips queue-fallback when completion direct send reports gatewayTimedOut", async () => {
+    const queue = vi.fn(async () => "steered" as const);
+    const direct = vi.fn(async () => ({
+      delivered: false,
+      path: "direct" as const,
+      error: "gateway timeout after 90000ms",
+      gatewayTimedOut: true,
+    }));
+
+    const result = await runSubagentAnnounceDispatch({
+      expectsCompletionMessage: true,
+      queue,
+      direct,
+    });
+
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect(queue).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      delivered: false,
+      path: "direct",
+      gatewayTimedOut: true,
+      error: "gateway timeout after 90000ms",
+    });
+    expect(result.phases).toEqual([
+      {
+        phase: "direct-primary",
+        delivered: false,
+        path: "direct",
+        error: "gateway timeout after 90000ms",
+      },
+    ]);
+  });
 });

@@ -123,4 +123,36 @@ describe("startGatewayMaintenanceTimers", () => {
 
     stopMaintenanceTimers(timers);
   });
+
+  it("retains in-flight accepted dedupe entries past the 5-minute terminal TTL while pruning completed entries", async () => {
+    vi.useFakeTimers();
+    const baseNow = 1_700_000_000_000;
+    vi.setSystemTime(baseNow);
+    const { startGatewayMaintenanceTimers } = await import("./server-maintenance.js");
+
+    const deps = createMaintenanceTimerDeps();
+    deps.dedupe.set("agent:announce:in-flight", {
+      ts: baseNow,
+      ok: true,
+      payload: { runId: "run-in-flight", status: "accepted", acceptedAt: baseNow },
+    });
+    deps.dedupe.set("agent:announce:completed", {
+      ts: baseNow,
+      ok: true,
+      payload: { runId: "run-completed", status: "ok", summary: "completed" },
+    });
+
+    const timers = startGatewayMaintenanceTimers(deps);
+
+    // After 6 minutes (> 5m DEDUPE_TTL_MS), completed entry is pruned but accepted entry stays.
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(deps.dedupe.has("agent:announce:completed")).toBe(false);
+    expect(deps.dedupe.has("agent:announce:in-flight")).toBe(true);
+
+    // After 61 minutes (> 60m IN_FLIGHT_DEDUPE_TTL_MS), abandoned accepted entry is eventually pruned.
+    await vi.advanceTimersByTimeAsync(55 * 60_000);
+    expect(deps.dedupe.has("agent:announce:in-flight")).toBe(false);
+
+    stopMaintenanceTimers(timers);
+  });
 });

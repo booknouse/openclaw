@@ -75,16 +75,31 @@ export function startGatewayMaintenanceTimers(params: {
     .catch((err) => params.logHealth.error(`initial refresh failed: ${formatError(err)}`));
 
   // dedupe cache cleanup
+  const IN_FLIGHT_DEDUPE_TTL_MS = 60 * 60_000;
+  const isInFlightDedupeEntry = (entry: DedupeEntry): boolean => {
+    if (!entry.ok || !entry.payload || typeof entry.payload !== "object") {
+      return false;
+    }
+    return (entry.payload as { status?: unknown }).status === "accepted";
+  };
   const dedupeCleanup = setInterval(() => {
     const AGENT_RUN_SEQ_MAX = 10_000;
     const now = Date.now();
     for (const [k, v] of params.dedupe) {
-      if (now - v.ts > DEDUPE_TTL_MS) {
+      const ttlMs = isInFlightDedupeEntry(v) ? IN_FLIGHT_DEDUPE_TTL_MS : DEDUPE_TTL_MS;
+      if (now - v.ts > ttlMs) {
         params.dedupe.delete(k);
       }
     }
     if (params.dedupe.size > DEDUPE_MAX) {
-      const entries = [...params.dedupe.entries()].toSorted((a, b) => a[1].ts - b[1].ts);
+      const entries = [...params.dedupe.entries()].toSorted((a, b) => {
+        const aInFlight = isInFlightDedupeEntry(a[1]) ? 1 : 0;
+        const bInFlight = isInFlightDedupeEntry(b[1]) ? 1 : 0;
+        if (aInFlight !== bInFlight) {
+          return aInFlight - bInFlight;
+        }
+        return a[1].ts - b[1].ts;
+      });
       for (let i = 0; i < params.dedupe.size - DEDUPE_MAX; i++) {
         params.dedupe.delete(entries[i][0]);
       }

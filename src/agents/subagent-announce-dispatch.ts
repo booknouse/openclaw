@@ -6,6 +6,8 @@ export type SubagentAnnounceDeliveryResult = {
   delivered: boolean;
   path: SubagentDeliveryPath;
   error?: string;
+  /** True when Gateway timed out waiting for final after likely accepting the request into the session lane. */
+  gatewayTimedOut?: boolean;
   phases?: SubagentAnnounceDispatchPhaseResult[];
 };
 
@@ -41,6 +43,7 @@ export function mapQueueOutcomeToDeliveryResult(
 
 export async function runSubagentAnnounceDispatch(params: {
   expectsCompletionMessage: boolean;
+  preferQueueFirst?: boolean;
   signal?: AbortSignal;
   queue: () => Promise<SubagentAnnounceQueueOutcome>;
   direct: () => Promise<SubagentAnnounceDeliveryResult>;
@@ -69,7 +72,7 @@ export async function runSubagentAnnounceDispatch(params: {
     });
   }
 
-  if (!params.expectsCompletionMessage) {
+  if (!params.expectsCompletionMessage || params.preferQueueFirst) {
     const primaryQueue = mapQueueOutcomeToDeliveryResult(await params.queue());
     appendPhase("queue-primary", primaryQueue);
     if (primaryQueue.delivered) {
@@ -84,6 +87,12 @@ export async function runSubagentAnnounceDispatch(params: {
   const primaryDirect = await params.direct();
   appendPhase("direct-primary", primaryDirect);
   if (primaryDirect.delivered) {
+    return withPhases(primaryDirect);
+  }
+
+  if (primaryDirect.gatewayTimedOut) {
+    // Do not fall back to steer/queue when the direct gateway agent call timed out
+    // waiting for final — the request may already be accepted and queued in the parent lane.
     return withPhases(primaryDirect);
   }
 

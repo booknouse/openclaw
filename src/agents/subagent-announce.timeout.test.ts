@@ -56,9 +56,16 @@ vi.mock("./subagent-depth.js", () => ({
   getSubagentDepthFromSessionStore: (sessionKey?: string) => requesterDepthResolver(sessionKey),
 }));
 
+let embeddedPiRunActive = false;
+const queuedEmbeddedMessages: Array<{ sessionId: string; message: string }> = [];
+let queueEmbeddedPiMessageResult = false;
+
 vi.mock("./pi-embedded.js", () => ({
-  isEmbeddedPiRunActive: () => false,
-  queueEmbeddedPiMessage: () => false,
+  isEmbeddedPiRunActive: () => embeddedPiRunActive,
+  queueEmbeddedPiMessage: (sessionId: string, message: string) => {
+    queuedEmbeddedMessages.push({ sessionId, message });
+    return queueEmbeddedPiMessageResult;
+  },
   waitForEmbeddedPiRunEnd: async () => true,
 }));
 
@@ -153,6 +160,9 @@ describe("subagent announce timeout config", () => {
     shouldIgnorePostCompletion = false;
     pendingDescendantRuns = 0;
     fallbackRequesterResolution = null;
+    embeddedPiRunActive = false;
+    queuedEmbeddedMessages.length = 0;
+    queueEmbeddedPiMessageResult = false;
   });
 
   it("uses 90s timeout by default for direct announce agent call", async () => {
@@ -300,5 +310,66 @@ describe("subagent announce timeout config", () => {
     expect(directAgentCall?.params?.channel).toBe("discord");
     expect(directAgentCall?.params?.to).toBe("chan-main");
     expect(directAgentCall?.params?.accountId).toBe("acct-main");
+  });
+
+  it("steers immediately without blocking direct agent RPC for active internal webchat completion announce", async () => {
+    embeddedPiRunActive = true;
+    queueEmbeddedPiMessageResult = true;
+    sessionStore["agent:main:main"] = {
+      sessionId: "parent-webchat-active",
+      queueMode: "steer",
+    };
+
+    const didAnnounce = await runAnnounceFlowForTest("run-webchat-active-steer", {
+      requesterOrigin: { channel: "webchat" },
+      expectsCompletionMessage: true,
+    });
+
+    expect(didAnnounce).toBe(true);
+    expect(queuedEmbeddedMessages).toHaveLength(1);
+    expect(queuedEmbeddedMessages[0]?.sessionId).toBe("parent-webchat-active");
+    expect(queuedEmbeddedMessages[0]?.message).toContain("[Internal task completion event]");
+    expect(findFinalDirectAgentCall()).toBeUndefined();
+  });
+
+  it("does not retry or fall back to steer when internal completion direct announce hits gateway timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      sessionStore["agent:main:main"] = {
+        sessionId: "parent-webchat-race",
+        queueMode: "steer",
+      };
+      // Parent appears idle when dispatch starts, then becomes busy while direct agent RPC times out.
+      embeddedPiRunActive = false;
+      queueEmbeddedPiMessageResult = true;
+      callGatewayImpl = async (request) => {
+        if (request.method === "chat.history") {
+          return { messages: [] };
+        }
+        embeddedPiRunActive = true;
+        throw new Error("gateway timeout after 90000ms");
+      };
+
+      const firstAttempt = await runAnnounceFlowForTest("run-webchat-timeout-dedupe", {
+        requesterOrigin: { channel: "webchat" },
+        expectsCompletionMessage: true,
+      });
+      expect(firstAttempt).toBe(false);
+      expect(
+        gatewayCalls.filter((call) => call.method === "agent" && call.expectFinal === true),
+      ).toHaveLength(1);
+      expect(queuedEmbeddedMessages).toHaveLength(0);
+
+      // Even if cleanup retries while the parent is now active, do not switch to steer
+      // because the same direct idempotencyKey is already accepted in the parent lane.
+      const secondAttempt = await runAnnounceFlowForTest("run-webchat-timeout-dedupe", {
+        requesterOrigin: { channel: "webchat" },
+        expectsCompletionMessage: true,
+      });
+      expect(secondAttempt).toBe(false);
+      expect(queuedEmbeddedMessages).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
