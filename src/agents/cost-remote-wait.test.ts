@@ -314,3 +314,59 @@ it("persists non-cost delegated ownership without manufacturing cost routing met
     expect(mocks.child.mock.results[0].value.costTask).toBeUndefined();
   });
 });
+
+it("aligns foreground cost-remote deadlineAt to two-tier hardMaxTimeoutMs and respects maxTimeoutSeconds=0", async () => {
+  const startedAt = Date.now();
+  await withCostRemoteRun({ ...params(), timeoutMs: 600_000, config: {} }, true, async () => {
+    const ticket = runtime.prepare({
+      taskId: "job-ext",
+      toolCallId: "call",
+      toolName: "remote_run",
+    });
+    // 600s base extends to 1200s hard cap by default.
+    expect(ticket.deadlineAt - startedAt).toBeGreaterThanOrEqual(1_195_000);
+    expect(ticket.deadlineAt - startedAt).toBeLessThanOrEqual(1_210_000);
+  });
+
+  const startedNoExt = Date.now();
+  await withCostRemoteRun(
+    { ...params(), timeoutMs: 600_000, config: { agents: { defaults: { maxTimeoutSeconds: 0 } } } },
+    true,
+    async () => {
+      const ticket = runtime.prepare({
+        taskId: "job-base",
+        toolCallId: "call",
+        toolName: "remote_run",
+      });
+      expect(ticket.deadlineAt - startedNoExt).toBeGreaterThanOrEqual(595_000);
+      expect(ticket.deadlineAt - startedNoExt).toBeLessThanOrEqual(610_000);
+    },
+  );
+});
+
+it("aborts with a TimeoutError when the cost-remote deadline timer fires", async () => {
+  vi.useFakeTimers();
+  try {
+    const p = {
+      ...params(),
+      timeoutMs: 1_000,
+      config: { agents: { defaults: { maxTimeoutSeconds: 0 } } },
+    };
+    let capturedSignal: AbortSignal | undefined;
+    const runPromise = withCostRemoteRun(p, true, async () => {
+      capturedSignal = p.abortSignal;
+      await new Promise<void>((resolve) => {
+        capturedSignal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    });
+    // Advance past 1_000ms + 5_000ms foreground backstop grace.
+    await vi.advanceTimersByTimeAsync(6_100);
+    await runPromise;
+    expect(capturedSignal?.aborted).toBe(true);
+    const reason = capturedSignal?.reason as Error | undefined;
+    expect(reason?.name).toBe("TimeoutError");
+    expect(reason?.message).toBe("Cost task deadline reached");
+  } finally {
+    vi.useRealTimers();
+  }
+});

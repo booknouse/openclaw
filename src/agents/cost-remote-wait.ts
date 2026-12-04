@@ -9,6 +9,15 @@ import {
 } from "./cost-remote-wait-store.js";
 import { foregroundRemoteContext } from "./foreground-remote-session.js";
 import type { RunEmbeddedPiAgentParams } from "./pi-embedded-runner/run/params.js";
+import { resolveRunTimeoutBudget } from "./pi-embedded-runner/run/run-timeout-controller.js";
+
+const COST_DEADLINE_BACKSTOP_GRACE_MS = 5_000;
+
+function makeCostDeadlineTimeoutError(message = "Cost task deadline reached"): Error {
+  const err = new Error(message);
+  err.name = "TimeoutError";
+  return err;
+}
 
 // Plugin SDK and agent entrypoints are emitted into different build chunks.
 // Waiting ownership and callbacks must be shared across all copies in one process.
@@ -102,6 +111,12 @@ export async function withCostRemoteRun<T>(
       costRemoteStore().save(item);
     }
   }
+  const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
+  const effectiveHardTimeoutMs = resolveRunTimeoutBudget({
+    baseTimeoutMs: params.timeoutMs,
+    cfg: params.config,
+    isProbeSession,
+  }).hardMaxTimeoutMs;
   const owner: CostRemoteOwner = {
     routingIndependent: !!foreground,
     runId: params.runId,
@@ -112,7 +127,7 @@ export async function withCostRemoteRun<T>(
     model: `${params.provider}/${params.model}`,
     startedAt: Date.now(),
     deadlineAt: Math.min(
-      Date.now() + params.timeoutMs,
+      Date.now() + effectiveHardTimeoutMs,
       ...resumed.map((item) => item.owner.deadlineAt),
     ),
     extraSystemPrompt: params.extraSystemPrompt,
@@ -158,10 +173,17 @@ export async function withCostRemoteRun<T>(
   params.abortSignal = originalSignal
     ? AbortSignal.any([originalSignal, cancellation.signal])
     : cancellation.signal;
-  aborters.set(owner.runId, (reason) => cancellation.abort(new Error(reason)));
+  aborters.set(owner.runId, (reason) =>
+    cancellation.abort(
+      reason === "Cost task deadline reached"
+        ? makeCostDeadlineTimeoutError(reason)
+        : new Error(reason),
+    ),
+  );
+  const backstopGraceMs = !child && resumed.length === 0 ? COST_DEADLINE_BACKSTOP_GRACE_MS : 0;
   const deadlineTimer = setTimeout(
-    () => cancellation.abort(new Error("Cost task deadline reached")),
-    Math.max(1, owner.deadlineAt - Date.now()),
+    () => cancellation.abort(makeCostDeadlineTimeoutError()),
+    Math.max(1, owner.deadlineAt - Date.now()) + backstopGraceMs,
   );
   active.add(owner.runId);
   try {

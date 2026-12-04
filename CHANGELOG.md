@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.30
+
+### Fixes
+
+- Agents/timeouts: align `cost-remote-wait` run deadlines (`owner.deadlineAt` and `deadlineTimer`) with `resolveRunTimeoutBudget(...).hardMaxTimeoutMs` (plus a 5s backstop grace on foreground runs so `attempt.ts`'s two-tier controller fires first) and tag deadline aborts with `TimeoutError` so `stopReason: "timeout"` propagates end-to-end instead of aborting extended runs at `baseTimeout` with `stopReason: "aborted"`.
+
 ## 2026.3.13-cortex.29
 
 ### Fixes
