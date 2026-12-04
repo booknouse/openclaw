@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.34
+
+### Fixes
+
+- Agents/subagents: route queued completion announces (`sendAnnounce`) through `resolveDirectAnnounceDeliveryTarget` with `expectsCompletionMessage` preserved across `collect`-mode batching, so internal/webchat requester sessions without external channel targets send `deliver: false` instead of `deliver: true` (preventing `INVALID_REQUEST` drain loops when a subagent completes while an internal parent run is active; supersedes `2026.3.13-cortex.33`).
+
 ## 2026.3.13-cortex.33
 
 ### Fixes

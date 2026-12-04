@@ -23,6 +23,7 @@ export type AnnounceQueueItem = {
   // Stable announce identity shared by direct + queued delivery paths.
   // Optional for backward compatibility with previously queued items.
   announceId?: string;
+  expectsCompletionMessage?: boolean;
   prompt: string;
   summaryLine?: string;
   internalEvents?: AgentInternalEvent[];
@@ -157,8 +158,12 @@ function scheduleAnnounceDrain(key: string) {
           if (!last) {
             break;
           }
+          const expectsCompletionMessage =
+            items.some((item) => item.expectsCompletionMessage === true) ||
+            last.expectsCompletionMessage;
           await queue.send({
             ...last,
+            expectsCompletionMessage,
             prompt,
             internalEvents: internalEvents.length > 0 ? internalEvents : last.internalEvents,
           });

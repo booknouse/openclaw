@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type GatewayCall = {
   method?: string;
@@ -78,6 +78,7 @@ vi.mock("./subagent-registry.js", () => ({
   resolveRequesterForChildSession: () => fallbackRequesterResolution,
 }));
 
+import { resetAnnounceQueuesForTests } from "./subagent-announce-queue.js";
 import { runSubagentAnnounceFlow } from "./subagent-announce.js";
 
 type AnnounceFlowParams = Parameters<typeof runSubagentAnnounceFlow>[0];
@@ -163,6 +164,11 @@ describe("subagent announce timeout config", () => {
     embeddedPiRunActive = false;
     queuedEmbeddedMessages.length = 0;
     queueEmbeddedPiMessageResult = false;
+    resetAnnounceQueuesForTests();
+  });
+
+  afterEach(() => {
+    resetAnnounceQueuesForTests();
   });
 
   it("uses 90s timeout by default for direct announce agent call", async () => {
@@ -368,6 +374,98 @@ describe("subagent announce timeout config", () => {
       });
       expect(secondAttempt).toBe(false);
       expect(queuedEmbeddedMessages).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("queues active internal webchat completion announce with deliver=false in collect mode", async () => {
+    vi.useFakeTimers();
+    try {
+      embeddedPiRunActive = true;
+      sessionStore["agent:main:main"] = {
+        sessionId: "parent-webchat-collect",
+        channel: "webchat",
+        queueMode: "collect",
+      };
+      configOverride = {
+        session: defaultSessionConfig,
+        messages: {
+          queue: {
+            mode: "collect",
+            debounceMs: 10,
+          },
+        },
+      };
+
+      const didAnnounce = await runAnnounceFlowForTest("run-webchat-active-collect", {
+        requesterOrigin: { channel: "webchat" },
+        expectsCompletionMessage: true,
+      });
+      expect(didAnnounce).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(50);
+
+      const queuedAgentCalls = gatewayCalls.filter((call) => call.method === "agent");
+      expect(queuedAgentCalls).toHaveLength(1);
+      expect(queuedAgentCalls[0]?.expectFinal).toBeUndefined();
+      expect(queuedAgentCalls[0]?.params?.sessionKey).toBe("agent:main:main");
+      expect(queuedAgentCalls[0]?.params?.deliver).toBe(false);
+      expect(queuedAgentCalls[0]?.params?.channel).toBeUndefined();
+      expect(queuedAgentCalls[0]?.params?.to).toBeUndefined();
+      expect(queuedAgentCalls[0]?.params?.message).toContain("[Internal task completion event]");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves external delivery target when queued announce drains for external channel", async () => {
+    vi.useFakeTimers();
+    try {
+      embeddedPiRunActive = true;
+      sessionStore["agent:main:main"] = {
+        sessionId: "parent-discord-collect",
+        queueMode: "collect",
+      };
+      configOverride = {
+        session: defaultSessionConfig,
+        messages: {
+          queue: {
+            mode: "collect",
+            debounceMs: 10,
+          },
+        },
+      };
+      let agentCalls = 0;
+      callGatewayImpl = async (request) => {
+        if (request.method === "chat.history") {
+          return { messages: [] };
+        }
+        if (request.method === "agent") {
+          agentCalls += 1;
+          if (agentCalls === 1 && request.expectFinal === true) {
+            throw new Error("direct failed");
+          }
+        }
+        return {};
+      };
+
+      const didAnnounce = await runAnnounceFlowForTest("run-discord-queue-fallback", {
+        requesterOrigin: { channel: "discord", to: "channel:123", accountId: "acct-1" },
+        expectsCompletionMessage: true,
+      });
+      expect(didAnnounce).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(50);
+
+      const queuedCall = gatewayCalls.find(
+        (call) => call.method === "agent" && call.expectFinal !== true,
+      );
+      expect(queuedCall).toBeDefined();
+      expect(queuedCall?.params?.deliver).toBe(true);
+      expect(queuedCall?.params?.channel).toBe("discord");
+      expect(queuedCall?.params?.to).toBe("channel:123");
+      expect(queuedCall?.params?.accountId).toBe("acct-1");
     } finally {
       vi.useRealTimers();
     }

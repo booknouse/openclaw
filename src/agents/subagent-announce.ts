@@ -646,8 +646,17 @@ async function sendAnnounce(item: AnnounceQueueItem) {
   const announceTimeoutMs = resolveSubagentAnnounceTimeoutMs(cfg);
   const requesterIsSubagent = isInternalAnnounceRequesterSession(item.sessionKey);
   const origin = item.origin;
+  const { effectiveDirectOrigin, directChannel, directTo, shouldDeliverExternally } =
+    resolveDirectAnnounceDeliveryTarget({
+      expectsCompletionMessage: item.expectsCompletionMessage ?? false,
+      completionDirectOrigin: origin,
+      directOrigin: origin,
+      requesterIsSubagent,
+    });
   const threadId =
-    origin?.threadId != null && origin.threadId !== "" ? String(origin.threadId) : undefined;
+    effectiveDirectOrigin?.threadId != null && effectiveDirectOrigin.threadId !== ""
+      ? String(effectiveDirectOrigin.threadId)
+      : undefined;
   const idempotencyKey = buildAnnounceIdempotencyKey(
     resolveQueueAnnounceId({
       announceId: item.announceId,
@@ -660,11 +669,11 @@ async function sendAnnounce(item: AnnounceQueueItem) {
     params: {
       sessionKey: item.sessionKey,
       message: item.prompt,
-      channel: requesterIsSubagent ? undefined : origin?.channel,
-      accountId: requesterIsSubagent ? undefined : origin?.accountId,
-      to: requesterIsSubagent ? undefined : origin?.to,
-      threadId: requesterIsSubagent ? undefined : threadId,
-      deliver: !requesterIsSubagent,
+      channel: shouldDeliverExternally ? directChannel || undefined : undefined,
+      accountId: shouldDeliverExternally ? effectiveDirectOrigin?.accountId : undefined,
+      to: shouldDeliverExternally ? directTo || undefined : undefined,
+      threadId: shouldDeliverExternally ? threadId : undefined,
+      deliver: shouldDeliverExternally,
       internalEvents: item.internalEvents,
       inputProvenance: {
         kind: "inter_session",
@@ -721,6 +730,7 @@ function buildAnnounceQueueKey(sessionKey: string, origin?: DeliveryContext): st
 async function maybeQueueSubagentAnnounce(params: {
   requesterSessionKey: string;
   announceId?: string;
+  expectsCompletionMessage?: boolean;
   triggerMessage: string;
   steerMessage: string;
   summaryLine?: string;
@@ -767,6 +777,7 @@ async function maybeQueueSubagentAnnounce(params: {
       key: buildAnnounceQueueKey(canonicalKey, origin),
       item: {
         announceId: params.announceId,
+        expectsCompletionMessage: params.expectsCompletionMessage,
         prompt: params.triggerMessage,
         summaryLine: params.summaryLine,
         internalEvents: params.internalEvents,
@@ -960,6 +971,7 @@ async function deliverSubagentAnnouncement(params: {
       await maybeQueueSubagentAnnounce({
         requesterSessionKey: params.requesterSessionKey,
         announceId: params.announceId,
+        expectsCompletionMessage: params.expectsCompletionMessage,
         triggerMessage: params.triggerMessage,
         steerMessage: params.steerMessage,
         summaryLine: params.summaryLine,
