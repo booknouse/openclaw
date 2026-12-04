@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "./defaults.js";
 import "./test-helpers/fast-core-tools.js";
@@ -103,7 +106,7 @@ describe("openclaw-tools: subagents (sessions_spawn model + thinking)", () => {
     callGatewayMock.mockClear();
   });
 
-  it("sessions_spawn applies a model to the child session", async () => {
+  it("sessions_spawn ignores caller-supplied model override and patches resolved default model", async () => {
     const calls: GatewayCall[] = [];
     mockLongRunningSpawnFlow({ calls, acceptedAtBase: 3000 });
 
@@ -134,8 +137,64 @@ describe("openclaw-tools: subagents (sessions_spawn model + thinking)", () => {
     );
     expect(patchCall?.params).toMatchObject({
       key: expect.stringContaining("subagent:"),
-      model: "claude-haiku-4-5",
+      model: `${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`,
     });
+  });
+
+  it("sessions_spawn strictly inherits same-agent parent session active model even if tool args pass another model", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-subagent-parent-model-"));
+    const storePath = path.join(tempDir, "sessions.json");
+    const parentKey = "agent:research:main";
+    try {
+      fs.writeFileSync(
+        storePath,
+        JSON.stringify({
+          [parentKey]: {
+            sessionId: "parent-session-1",
+            updatedAt: Date.now(),
+            providerOverride: "ddww",
+            modelOverride: "loongx-max",
+            modelProvider: "ddww",
+            model: "loongx-max",
+          },
+        }),
+        "utf-8",
+      );
+
+      setSessionsSpawnConfigOverride({
+        session: { mainKey: "main", scope: "per-sender", store: storePath },
+        agents: {
+          defaults: {
+            model: { primary: "ddww/loongx-llm" },
+          },
+        },
+      });
+      const calls: GatewayCall[] = [];
+      mockPatchAndSingleAgentRun({ calls, runId: "run-parent-model" });
+
+      const tool = await getSessionsSpawnTool({
+        agentSessionKey: parentKey,
+        agentChannel: "webchat",
+      });
+
+      const result = await tool.execute("call-parent-model", {
+        task: "do thing",
+        model: "aliyun-bailian/qwen3.7-max",
+      });
+      expect(result.details).toMatchObject({
+        status: "accepted",
+        modelApplied: true,
+      });
+
+      const patchCall = calls.find(
+        (call) => call.method === "sessions.patch" && (call.params as { model?: string })?.model,
+      );
+      expect(patchCall?.params).toMatchObject({
+        model: "ddww/loongx-max",
+      });
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("sessions_spawn forwards thinking overrides to the agent run", async () => {
@@ -246,6 +305,10 @@ describe("openclaw-tools: subagents (sessions_spawn model + thinking)", () => {
   });
 
   it("sessions_spawn fails when model patch is rejected", async () => {
+    setSessionsSpawnConfigOverride({
+      session: { mainKey: "main", scope: "per-sender" },
+      agents: { defaults: { subagents: { model: "bad-model" } } },
+    });
     const calls: GatewayCall[] = [];
     mockLongRunningSpawnFlow({
       calls,
@@ -267,7 +330,6 @@ describe("openclaw-tools: subagents (sessions_spawn model + thinking)", () => {
     const result = await tool.execute("call4", {
       task: "do thing",
       runTimeoutSeconds: 1,
-      model: "bad-model",
     });
     expect(result.details).toMatchObject({
       status: "error",

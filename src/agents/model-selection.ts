@@ -1,4 +1,7 @@
-import { resolveThinkingDefaultForModel } from "../auto-reply/thinking.js";
+import {
+  resolveSupportedThinkingLevel,
+  resolveThinkingDefaultForModel,
+} from "../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../config/config.js";
 import {
   resolveAgentModelFallbackValues,
@@ -451,17 +454,19 @@ export function resolveSubagentSpawnModelSelection(params: {
   cfg: OpenClawConfig;
   agentId: string;
   modelOverride?: unknown;
+  requesterModel?: unknown;
 }): string {
   const runtimeDefault = resolveDefaultModelForAgent({
     cfg: params.cfg,
     agentId: params.agentId,
   });
+  const agentConfig = resolveAgentConfig(params.cfg, params.agentId);
   return (
     normalizeModelSelection(params.modelOverride) ??
-    resolveSubagentConfiguredModelSelection({
-      cfg: params.cfg,
-      agentId: params.agentId,
-    }) ??
+    normalizeModelSelection(agentConfig?.subagents?.model) ??
+    normalizeModelSelection(params.cfg.agents?.defaults?.subagents?.model) ??
+    normalizeModelSelection(params.requesterModel) ??
+    normalizeModelSelection(agentConfig?.model) ??
     normalizeModelSelection(resolveAgentModelPrimaryValue(params.cfg.agents?.defaults?.model)) ??
     `${runtimeDefault.provider}/${runtimeDefault.model}`
   );
@@ -651,6 +656,7 @@ export function resolveThinkingDefault(params: {
   const perModelThinking =
     configuredModels?.[canonicalKey]?.params?.thinking ??
     (legacyKey ? configuredModels?.[legacyKey]?.params?.thinking : undefined);
+  let resolved: ThinkLevel;
   if (
     perModelThinking === "off" ||
     perModelThinking === "minimal" ||
@@ -660,16 +666,21 @@ export function resolveThinkingDefault(params: {
     perModelThinking === "xhigh" ||
     perModelThinking === "adaptive"
   ) {
-    return perModelThinking;
+    resolved = perModelThinking;
+  } else if (params.cfg.agents?.defaults?.thinkingDefault) {
+    resolved = params.cfg.agents.defaults.thinkingDefault;
+  } else {
+    resolved = resolveThinkingDefaultForModel({
+      provider: params.provider,
+      model: params.model,
+      catalog: params.catalog,
+    });
   }
-  const configured = params.cfg.agents?.defaults?.thinkingDefault;
-  if (configured) {
-    return configured;
-  }
-  return resolveThinkingDefaultForModel({
+  return resolveSupportedThinkingLevel({
     provider: params.provider,
     model: params.model,
-    catalog: params.catalog,
+    cfg: params.cfg,
+    level: resolved,
   });
 }
 

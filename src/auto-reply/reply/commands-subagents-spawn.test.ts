@@ -119,12 +119,12 @@ describe("/subagents spawn command", () => {
     expect(spawnCtx.agentSessionKey).toBeDefined();
   });
 
-  it("spawns with --model flag and passes model to spawnSubagentDirect", async () => {
+  it("ignores --model flag so subagents strictly follow parent/configured model", async () => {
     const spawnParams = await runSpawnWithFlag(
       "--model openai/gpt-4o",
       acceptedResult({ modelApplied: true }),
     );
-    expect(spawnParams.model).toBe("openai/gpt-4o");
+    expect(spawnParams.model).toBeUndefined();
     expect(spawnParams.task).toBe("do the thing");
   });
 

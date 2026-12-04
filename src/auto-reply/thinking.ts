@@ -231,6 +231,57 @@ export function resolveThinkingDefaultForModel(params: {
   return "off";
 }
 
+const ORDERED_NON_OFF_THINK_LEVELS: readonly ThinkLevel[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/**
+ * Clamp a default/requested thinking level to a value supported by the model's
+ * declared `compat.supportedReasoningEfforts`, when declared.
+ */
+export function resolveSupportedThinkingLevel(params: {
+  provider?: string | null;
+  model?: string | null;
+  cfg?: OpenClawConfig;
+  level: ThinkLevel;
+}): ThinkLevel {
+  const declared = resolveConfiguredReasoningEfforts(params.provider, params.model, params.cfg);
+  if (!declared || declared.length === 0) {
+    return params.level;
+  }
+  const requestedEffort = params.level === "off" ? "none" : params.level;
+  if (declared.includes(requestedEffort)) {
+    return params.level;
+  }
+  if (params.level === "off") {
+    const lowestSupported = ORDERED_NON_OFF_THINK_LEVELS.find((candidate) =>
+      declared.includes(candidate),
+    );
+    return lowestSupported ?? params.level;
+  }
+  const requestedIdx = ORDERED_NON_OFF_THINK_LEVELS.indexOf(params.level);
+  if (requestedIdx >= 0) {
+    for (let idx = requestedIdx - 1; idx >= 0; idx -= 1) {
+      const candidate = ORDERED_NON_OFF_THINK_LEVELS[idx];
+      if (declared.includes(candidate)) {
+        return candidate;
+      }
+    }
+    for (let idx = requestedIdx + 1; idx < ORDERED_NON_OFF_THINK_LEVELS.length; idx += 1) {
+      const candidate = ORDERED_NON_OFF_THINK_LEVELS[idx];
+      if (declared.includes(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return declared.includes("none") ? "off" : params.level;
+}
+
 type OnOffFullLevel = "off" | "on" | "full";
 
 function normalizeOnOffFullLevel(raw?: string | null): OnOffFullLevel | undefined {

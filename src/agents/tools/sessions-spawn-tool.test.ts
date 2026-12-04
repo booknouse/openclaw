@@ -61,11 +61,12 @@ describe("sessions_spawn tool", () => {
       childSessionKey: "agent:main:subagent:1",
       runId: "run-subagent",
     });
+    const schema = tool.parameters as { properties?: Record<string, unknown> };
+    expect(schema.properties?.model).toBeUndefined();
     expect(hoisted.spawnSubagentDirectMock).toHaveBeenCalledWith(
       expect.objectContaining({
         task: "build feature",
         agentId: "main",
-        model: "anthropic/claude-sonnet-4-6",
         thinking: "medium",
         runTimeoutSeconds: 5,
         thread: true,
@@ -76,6 +77,8 @@ describe("sessions_spawn tool", () => {
         agentSessionKey: "agent:main:main",
       }),
     );
+    const spawnArg = hoisted.spawnSubagentDirectMock.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(spawnArg.model).toBeUndefined();
     expect(hoisted.spawnAcpDirectMock).not.toHaveBeenCalled();
   });
 

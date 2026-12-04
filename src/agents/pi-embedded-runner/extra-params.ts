@@ -270,7 +270,18 @@ export function createDeclaredReasoningEffortWrapper(
   if (!declared?.length || !thinkingLevel) {
     return underlying;
   }
-  const requestedEffort = thinkingLevel === "off" ? "none" : thinkingLevel;
+  const rawRequestedEffort = thinkingLevel === "off" ? "none" : thinkingLevel;
+  let requestedEffort = rawRequestedEffort;
+  if (rawRequestedEffort === "none" && !declared.includes("none")) {
+    const fallbackEffort =
+      (["minimal", "low", "medium", "high", "xhigh", "max"] as const).find((candidate) =>
+        declared.includes(candidate),
+      ) ?? declared[0];
+    log.warn(
+      `reasoning effort "none" is not supported for ${provider}/${modelId}; clamping to "${fallbackEffort}"`,
+    );
+    requestedEffort = fallbackEffort;
+  }
   const stepDownPolicy = resolveToolLoopStepDownPolicy({
     requestedEffort,
     declared,
@@ -294,8 +305,9 @@ export function createDeclaredReasoningEffortWrapper(
       return underlying(model, context, options);
     }
     if (!declared.includes(requestedEffort)) {
+      const supportedList = declared.map((entry) => `'${entry}'`).join(", ");
       throw new Error(
-        `Reasoning effort "${requestedEffort}" is not supported for ${provider}/${modelId}`,
+        `Reasoning effort "${requestedEffort}" is not supported for ${provider}/${modelId}. Supported values are: ${supportedList}.`,
       );
     }
 

@@ -91,14 +91,36 @@ describe("declared reasoning effort transport", () => {
     expect(payload).not.toHaveProperty("reasoning");
   });
 
-  it("rejects unsupported efforts before requesting a response", () => {
+  it("rejects unsupported efforts before requesting a response and lists supported values", () => {
     const cfg = config();
     cfg.models!.providers!.ddww.models[0].compat!.supportedReasoningEfforts = ["low", "high"];
     const agent = { streamFn: streamSimpleOpenAIResponses as StreamFn };
     applyExtraParamsToAgent(agent, cfg, "ddww", model.id, undefined, "max");
     expect(() => agent.streamFn(model, { messages: [] })).toThrow(
-      'Reasoning effort "max" is not supported',
+      /Reasoning effort "max" is not supported.*Supported values are: 'low', 'high'/,
     );
+  });
+
+  it("clamps thinkingLevel=off to the lowest supported effort when none is not declared", () => {
+    const cfg = config();
+    cfg.models!.providers!.ddww.models[0].compat!.supportedReasoningEfforts = [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    let observedEffort: unknown;
+    const base: StreamFn = (m, _context, options) => {
+      const payload: Record<string, unknown> = {};
+      options?.onPayload?.(payload, m);
+      observedEffort = (payload.reasoning as Record<string, unknown> | undefined)?.effort;
+      return {} as ReturnType<StreamFn>;
+    };
+    const agent = { streamFn: base };
+    applyExtraParamsToAgent(agent, cfg, "ddww", model.id, undefined, "off");
+    void agent.streamFn(model, { messages: [] });
+    expect(observedEffort).toBe("low");
   });
 
   it("steps down max effort one-way to high on the 4th tool continuation and never flips back", () => {

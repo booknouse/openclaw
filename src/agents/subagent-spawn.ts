@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
+import JSON5 from "json5";
 import { formatThinkingLevels, normalizeThinkLevel } from "../auto-reply/thinking.js";
 import { DEFAULT_SUBAGENT_MAX_SPAWN_DEPTH } from "../config/agent-limits.js";
-import { loadConfig } from "../config/config.js";
+import { loadConfig, type OpenClawConfig } from "../config/config.js";
+import { resolveStorePath } from "../config/sessions/paths.js";
 import { callGateway } from "../gateway/call.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import {
@@ -114,6 +116,52 @@ export function splitModelRef(ref?: string) {
     return { provider, model };
   }
   return { provider: undefined, model: trimmed };
+}
+
+function resolveRequesterSessionModelRef(params: {
+  cfg: OpenClawConfig;
+  requesterInternalKey: string;
+  requesterAgentId: string;
+}): string | undefined {
+  try {
+    const parsed = parseAgentSessionKey(params.requesterInternalKey);
+    const storeAgentId = parsed?.agentId
+      ? normalizeAgentId(parsed.agentId)
+      : params.requesterAgentId;
+    const storePath = resolveStorePath(params.cfg.session?.store, { agentId: storeAgentId });
+    const raw = fsSync.readFileSync(storePath, "utf-8");
+    const parsedStore = JSON5.parse(raw);
+    if (!parsedStore || typeof parsedStore !== "object" || Array.isArray(parsedStore)) {
+      return undefined;
+    }
+    const store = parsedStore as Record<string, Record<string, unknown> | undefined>;
+    const entry =
+      store[params.requesterInternalKey] ?? store[params.requesterInternalKey.toLowerCase()];
+    if (!entry) {
+      return undefined;
+    }
+    const overrideModel = typeof entry.modelOverride === "string" ? entry.modelOverride.trim() : "";
+    if (overrideModel) {
+      if (overrideModel.includes("/")) {
+        return overrideModel;
+      }
+      const overrideProvider =
+        typeof entry.providerOverride === "string" ? entry.providerOverride.trim() : "";
+      return overrideProvider ? `${overrideProvider}/${overrideModel}` : overrideModel;
+    }
+    const runtimeModel = typeof entry.model === "string" ? entry.model.trim() : "";
+    if (runtimeModel) {
+      if (runtimeModel.includes("/")) {
+        return runtimeModel;
+      }
+      const runtimeProvider =
+        typeof entry.modelProvider === "string" ? entry.modelProvider.trim() : "";
+      return runtimeProvider ? `${runtimeProvider}/${runtimeModel}` : runtimeModel;
+    }
+  } catch {
+    // Best-effort only: unreadable store falls back to configured default.
+  }
+  return undefined;
 }
 
 function sanitizeMountPathHint(value?: string): string | undefined {
@@ -273,7 +321,8 @@ export async function spawnSubagentDirect(
       error: `Invalid agentId "${requestedAgentId}". Agent IDs must match [a-z0-9][a-z0-9_-]{0,63}. Use agents_list to discover valid targets.`,
     };
   }
-  const modelOverride = params.model;
+  // Subagent model is strictly controlled by operator config / parent session;
+  // ignore caller-supplied params.model so agents cannot self-select models.
   const thinkingOverrideRaw = params.thinking;
   const requestThreadBinding = params.thread === true;
   const sandboxMode = params.sandbox === "require" ? "require" : "inherit";
@@ -402,10 +451,18 @@ export async function spawnSubagentDirect(
     maxSpawnDepth,
   });
   const targetAgentConfig = resolveAgentConfig(cfg, targetAgentId);
+  const requesterModel =
+    targetAgentId === requesterAgentId
+      ? resolveRequesterSessionModelRef({
+          cfg,
+          requesterInternalKey,
+          requesterAgentId,
+        })
+      : undefined;
   const resolvedModel = resolveSubagentSpawnModelSelection({
     cfg,
     agentId: targetAgentId,
-    modelOverride,
+    requesterModel,
   });
 
   const resolvedThinkingDefaultRaw =
@@ -418,7 +475,7 @@ export async function spawnSubagentDirect(
     const normalized = normalizeThinkLevel(thinkingCandidateRaw);
     if (!normalized) {
       const { provider, model } = splitModelRef(resolvedModel);
-      const hint = formatThinkingLevels(provider, model);
+      const hint = formatThinkingLevels(provider, model, ", ", cfg);
       return {
         status: "error",
         error: `Invalid thinking level "${thinkingCandidateRaw}". Use one of: ${hint}.`,

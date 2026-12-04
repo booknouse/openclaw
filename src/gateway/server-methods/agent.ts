@@ -102,6 +102,53 @@ function dispatchAgentRunFromGateway(params: {
 }) {
   void agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps)
     .then((result) => {
+      const resultMeta = (
+        result as { meta?: { error?: { message?: unknown }; stopReason?: unknown } } | undefined
+      )?.meta;
+      const metaErrorMessage =
+        typeof resultMeta?.error?.message === "string" ? resultMeta.error.message.trim() : "";
+      const terminalErrorMessage = metaErrorMessage
+        ? metaErrorMessage
+        : resultMeta?.stopReason === "error"
+          ? (() => {
+              const resultPayloads = (
+                result as { payloads?: Array<{ text?: unknown }> } | undefined
+              )?.payloads;
+              const lastText = Array.isArray(resultPayloads)
+                ? [...resultPayloads]
+                    .toReversed()
+                    .find((entry) => typeof entry?.text === "string" && entry.text.trim())?.text
+                : undefined;
+              return typeof lastText === "string" && lastText.trim()
+                ? lastText.trim()
+                : "LLM request failed.";
+            })()
+          : undefined;
+      if (terminalErrorMessage) {
+        const error = errorShape(ErrorCodes.UNAVAILABLE, terminalErrorMessage);
+        const payload = {
+          runId: params.runId,
+          status: "error" as const,
+          summary: terminalErrorMessage,
+          error: terminalErrorMessage,
+          result,
+        };
+        setGatewayDedupeEntry({
+          dedupe: params.context.dedupe,
+          key: `agent:${params.idempotencyKey}`,
+          entry: {
+            ts: Date.now(),
+            ok: false,
+            payload,
+            error,
+          },
+        });
+        params.respond(false, payload, error, {
+          runId: params.runId,
+          error: terminalErrorMessage,
+        });
+        return;
+      }
       const payload = {
         runId: params.runId,
         status: "ok" as const,

@@ -649,4 +649,55 @@ describe("gateway agent handler", () => {
       }),
     );
   });
+
+  it("records terminal error status in gateway dedupe when agentCommand ends with stopReason=error", async () => {
+    mockMainSessionEntry({ sessionId: "err-session-1" });
+    mocks.agentCommand.mockResolvedValue({
+      payloads: [],
+      meta: {
+        durationMs: 120,
+        stopReason: "error",
+        error: {
+          kind: "assistant_error",
+          message: 'Reasoning effort "none" is not supported for ddww/loongx-llm',
+        },
+      },
+    });
+    const context = makeContext();
+    const respond = vi.fn();
+    await agentHandlers.agent({
+      params: {
+        message: "hello",
+        sessionKey: "agent:main:main",
+        idempotencyKey: "test-idem-terminal-error",
+      },
+      respond,
+      context,
+      req: { type: "req", id: "6", method: "agent" },
+      client: null,
+      isWebchatConnect: () => false,
+    });
+
+    await vi.waitFor(() =>
+      expect(respond).toHaveBeenCalledWith(
+        false,
+        expect.objectContaining({
+          runId: "test-idem-terminal-error",
+          status: "error",
+          error: 'Reasoning effort "none" is not supported for ddww/loongx-llm',
+        }),
+        expect.objectContaining({
+          message: 'Reasoning effort "none" is not supported for ddww/loongx-llm',
+        }),
+        expect.any(Object),
+      ),
+    );
+    expect(context.dedupe.get("agent:test-idem-terminal-error")).toMatchObject({
+      ok: false,
+      payload: {
+        status: "error",
+        error: 'Reasoning effort "none" is not supported for ddww/loongx-llm',
+      },
+    });
+  });
 });

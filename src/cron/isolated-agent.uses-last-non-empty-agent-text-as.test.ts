@@ -253,6 +253,50 @@ describe("runCronIsolatedAgentTurn", () => {
     });
   });
 
+  it("returns error when embedded run ends with assistant_error and no payloads", async () => {
+    await withTempHome(async (home) => {
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValue({
+        payloads: [],
+        meta: {
+          durationMs: 5,
+          agentMeta: { sessionId: "s", provider: "ddww", model: "loongx-llm" },
+          stopReason: "error",
+          error: {
+            kind: "assistant_error",
+            message: 'Reasoning effort "none" is not supported for ddww/loongx-llm.',
+          },
+        },
+      });
+      const { res } = await runCronTurn(home, {
+        jobPayload: DEFAULT_AGENT_TURN_PAYLOAD,
+        mockTexts: null,
+      });
+
+      expect(res.status).toBe("error");
+      expect(res.error).toContain('Reasoning effort "none" is not supported');
+    });
+  });
+
+  it("returns error when embedded run ends with stopReason=error even without meta.error or payloads", async () => {
+    await withTempHome(async (home) => {
+      vi.mocked(runEmbeddedPiAgent).mockResolvedValue({
+        payloads: [],
+        meta: {
+          durationMs: 5,
+          agentMeta: { sessionId: "s", provider: "ddww", model: "loongx-llm" },
+          stopReason: "error",
+        },
+      });
+      const { res } = await runCronTurn(home, {
+        jobPayload: DEFAULT_AGENT_TURN_PAYLOAD,
+        mockTexts: null,
+      });
+
+      expect(res.status).toBe("error");
+      expect(res.error).toBeTruthy();
+    });
+  });
+
   it("passes resolved agentDir to runEmbeddedPiAgent", async () => {
     await withTempHome(async (home) => {
       const { res } = await runCronTurn(home, {

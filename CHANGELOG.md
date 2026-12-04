@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.32
+
+### Fixes
+
+- Agents/subagents: disable model self-selection in `sessions_spawn`, `/subagents spawn --model`, and `spawnSubagentDirect`, and strictly inherit the same-agent requester session's active model (`providerOverride/modelOverride`, falling back to `modelProvider/model`) when no operator `subagents.model` is configured while keeping subagent thinking independent.
+- Agents/thinking: clamp unsupported `"off"` / `"none"` reasoning effort to the lowest declared supported effort in `resolveThinkingDefault` and `createDeclaredReasoningEffortWrapper` when `compat.supportedReasoningEfforts` excludes `"none"`, and include `Supported values are: ...` in thrown unsupported-effort errors.
+- Gateway/cron: surface terminal `stopReason: "error"` and `meta.error` (`kind: "assistant_error"`) as real error outcomes in `runEmbeddedPiAgent`, `dispatchAgentRunFromGateway` (`agent` / `agent.wait` / subagent announce), and `runCronIsolatedAgentTurn` instead of silently reporting `status: "ok"` with empty output.
+
 ## 2026.3.13-cortex.31
 
 ### Fixes

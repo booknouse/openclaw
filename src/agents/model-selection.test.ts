@@ -795,6 +795,46 @@ describe("model-selection", () => {
         }),
       ).toBe("adaptive");
     });
+
+    it("clamps thinkingDefault=off to the lowest supported reasoning effort when none is unsupported", () => {
+      const cfg = {
+        models: {
+          providers: {
+            ddww: {
+              api: "openai-responses",
+              baseUrl: "http://127.0.0.1:1/v1",
+              models: [
+                {
+                  id: "loongx-llm",
+                  name: "loongx-llm",
+                  reasoning: true,
+                  input: ["text"],
+                  contextWindow: 270000,
+                  maxTokens: 16384,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                  compat: {
+                    supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        agents: {
+          defaults: {
+            thinkingDefault: "off",
+          },
+        },
+      } as OpenClawConfig;
+
+      expect(
+        resolveThinkingDefault({
+          cfg,
+          provider: "ddww",
+          model: "loongx-llm",
+        }),
+      ).toBe("low");
+    });
   });
 });
 

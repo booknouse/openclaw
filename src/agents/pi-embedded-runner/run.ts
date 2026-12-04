@@ -1817,7 +1817,16 @@ async function runEmbeddedPiAgentInner(
               systemPromptReport: attempt.systemPromptReport,
               error: attempt.compactionFailure
                 ? { kind: "compaction_failure", message: attempt.compactionFailure.message }
-                : undefined,
+                : lastAssistant?.stopReason === "error" &&
+                    !attempt.clientToolCall &&
+                    !attempt.yieldDetected &&
+                    !aborted
+                  ? {
+                      kind: "assistant_error",
+                      message:
+                        assistantErrorText || formattedAssistantErrorText || "LLM request failed.",
+                    }
+                  : undefined,
               // Handle client tool calls (OpenResponses hosted tools)
               // Propagate the LLM stop reason so callers (lifecycle events,
               // ACP bridge) can distinguish end_turn from max_tokens.

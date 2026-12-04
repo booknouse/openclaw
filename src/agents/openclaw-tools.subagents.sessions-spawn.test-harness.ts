@@ -155,20 +155,20 @@ vi.mock("../../gateway/call.js", () => ({
   callGateway: (opts: unknown) => hoisted.callGatewayMock(opts),
 }));
 
-vi.mock("../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
+vi.mock("../config/config.js", async () => {
+  const paths = await vi.importActual<typeof import("../config/paths.js")>("../config/paths.js");
   return {
-    ...actual,
+    ...paths,
     loadConfig: () => hoisted.state.configOverride,
     resolveGatewayPort: () => 18789,
   };
 });
 
 // Same module, different specifier (used by tools under src/agents/tools/*).
-vi.mock("../../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
+vi.mock("../../config/config.js", async () => {
+  const paths = await vi.importActual<typeof import("../config/paths.js")>("../config/paths.js");
   return {
-    ...actual,
+    ...paths,
     loadConfig: () => hoisted.state.configOverride,
     resolveGatewayPort: () => 18789,
   };
