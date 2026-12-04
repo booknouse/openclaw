@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.31
+
+### Fixes
+
+- Agents/failover: prevent `runEmbeddedPiAgent` from triggering auth-profile rotation or `model_fallback` re-execution when a run hits `hard_timeout` or times out after real assistant/tool progress (covering both assistant and `promptError` timeout paths), while preserving initial-turn stall failover when no work has been performed.
+
 ## 2026.3.13-cortex.30
 
 ### Fixes

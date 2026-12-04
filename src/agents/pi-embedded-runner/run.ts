@@ -1073,10 +1073,17 @@ async function runEmbeddedPiAgentInner(
             aborted,
             promptError,
             timedOut,
+            timeoutReason,
             timedOutDuringCompaction,
             sessionIdUsed,
             lastAssistant,
           } = attempt;
+          const hasAttemptProgress =
+            attempt.assistantTexts.length > 0 ||
+            attempt.toolMetas.length > 0 ||
+            attempt.didSendViaMessagingTool;
+          const skipTimeoutFailover =
+            timeoutReason === "hard_timeout" || (timedOut && hasAttemptProgress);
           bootstrapPromptWarningSignaturesSeen =
             attempt.bootstrapPromptWarningSignaturesSeen ??
             (attempt.bootstrapPromptWarningSignature
@@ -1528,8 +1535,12 @@ async function runEmbeddedPiAgentInner(
             }
             // Throw FailoverError for prompt-side failover reasons when fallbacks
             // are configured so outer model fallback can continue on overload,
-            // rate-limit, auth, or billing failures.
-            if (fallbackConfigured && promptFailoverFailure) {
+            // rate-limit, auth, or billing failures. Never fail over a timeout
+            // after real tool/assistant progress or hard_timeout, as retrying
+            // on another model would replay side-effectful turns from scratch.
+            const skipPromptTimeoutFailover =
+              promptFailoverReason === "timeout" && (skipTimeoutFailover || hasAttemptProgress);
+            if (fallbackConfigured && promptFailoverFailure && !skipPromptTimeoutFailover) {
               const status = resolveFailoverStatus(promptFailoverReason ?? "unknown");
               logPromptFailoverDecision("fallback_model", { status });
               await maybeBackoffBeforeOverloadFailover(promptFailoverReason);
@@ -1614,9 +1625,21 @@ async function runEmbeddedPiAgentInner(
           }
 
           // Rotate on timeout to try another account/model path in this turn,
-          // but exclude post-prompt compaction timeouts (model succeeded; no profile issue).
+          // but exclude post-prompt compaction timeouts (model succeeded; no profile issue),
+          // hard_timeout (whole-run budget exhausted), and timeouts after real tool/assistant
+          // progress (falling back would replay side-effectful turns from scratch).
+          const skipAssistantTimeoutFailover =
+            assistantFailoverReason === "timeout" && (skipTimeoutFailover || hasAttemptProgress);
           const shouldRotate =
-            (!aborted && failoverFailure) || (timedOut && !timedOutDuringCompaction);
+            (!aborted && failoverFailure && !skipAssistantTimeoutFailover) ||
+            (timedOut && !timedOutDuringCompaction && !skipTimeoutFailover);
+
+          if (
+            !shouldRotate &&
+            (skipAssistantTimeoutFailover || (timedOut && skipTimeoutFailover))
+          ) {
+            logAssistantFailoverDecision("surface_error");
+          }
 
           if (shouldRotate) {
             if (lastProfileId) {

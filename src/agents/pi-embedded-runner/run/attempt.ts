@@ -169,6 +169,7 @@ import {
   createTwoTierRunTimeoutController,
   resolveLlmIdleTimeoutMs,
   resolveRunTimeoutBudget,
+  type RunTimeoutReason,
   wrapStreamFnWithIdleTimeout,
   wrapStreamFnWithSoftWrapUp,
 } from "./run-timeout-controller.js";
@@ -2309,6 +2310,7 @@ export async function runEmbeddedAttempt(
       let aborted = Boolean(params.abortSignal?.aborted);
       let yieldAborted = false;
       let timedOut = false;
+      let timeoutReason: RunTimeoutReason | undefined;
       let timedOutDuringCompaction = false;
       const getAbortReason = (signal: AbortSignal): unknown =>
         "reason" in signal ? (signal as { reason?: unknown }).reason : undefined;
@@ -2505,6 +2507,7 @@ export async function runEmbeddedAttempt(
           }
         },
         onTimeout: (info) => {
+          timeoutReason = info.reason;
           if (!isProbeSession) {
             log.warn(
               `embedded run timeout: runId=${params.runId} sessionId=${params.sessionId} ` +
@@ -3231,6 +3234,7 @@ export async function runEmbeddedAttempt(
       return {
         aborted,
         timedOut,
+        timeoutReason,
         timedOutDuringCompaction,
         promptError,
         sessionIdUsed,
