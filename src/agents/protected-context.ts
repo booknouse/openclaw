@@ -5,6 +5,7 @@ import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import { normalizeInputProvenance } from "../sessions/input-provenance.js";
 
 const LIMIT = 24_000;
+const SERIALIZED_JSON_BLOB_MIN_CHARS = 1024;
 const MAX_EVIDENCE_BYTES = 4 * 1024 * 1024;
 const MARKER = "\n<protected-context>\n";
 const END = "\n</protected-context>";
@@ -15,6 +16,23 @@ const CONSTRAINT = /不得|禁止|不要|必须|严禁|只读|do not|must|never/
 const IDENTIFIER =
   /(?:\/[\w.@-]+){2,}|\b[\w.-]+\.(?:py|ps1|sh|sql|ts)\b|\b(?:[a-f\d]{12,64}|[A-Z][A-Z\d_]+-\d[\w-]*)\b/g;
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function isLargeSerializedJsonBlob(value: string): boolean {
+  if (value.length < SERIALIZED_JSON_BLOB_MIN_CHARS) {
+    return false;
+  }
+  const first = value[0];
+  const last = value[value.length - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null;
+  } catch {
+    return false;
+  }
+}
 
 export class ProtectedContextError extends Error {
   constructor(
@@ -116,7 +134,7 @@ export function collectProtectedContext(
     if (!value) {
       return;
     }
-    if (protect && CONSTRAINT.test(value)) {
+    if (protect && CONSTRAINT.test(value) && !isLargeSerializedJsonBlob(value)) {
       constraints.add(value);
     }
     for (const match of value.matchAll(IDENTIFIER)) {

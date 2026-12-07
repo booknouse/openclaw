@@ -4,6 +4,7 @@ import type { OpenClawConfig } from "../../config/config.js";
 import {
   loadSessionStore,
   resolveStorePath,
+  type SessionAccessPolicy,
   type SessionCronPolicy,
 } from "../../config/sessions.js";
 import { normalizeCronJobCreate, normalizeCronJobPatch } from "../../cron/normalize.js";
@@ -12,6 +13,7 @@ import { normalizeHttpWebhookUrl } from "../../cron/webhook-url.js";
 import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
 import { extractTextFromChatContent } from "../../shared/chat-content.js";
 import { isRecord, truncateUtf16Safe } from "../../utils.js";
+import { resolveStoredSessionAccessPolicy } from "../access-policy.js";
 import { resolveSessionAgentId } from "../agent-scope.js";
 import { optionalStringEnum, stringEnum } from "../schema/typebox.js";
 import { type AnyAgentTool, jsonResult, readStringParam } from "./common.js";
@@ -67,7 +69,132 @@ type CronToolDeps = {
     agentSessionKey: string | undefined,
     cfg: OpenClawConfig,
   ) => SessionCronPolicy | undefined;
+  resolveSessionAccessPolicy?: (
+    agentSessionKey: string | undefined,
+    cfg: OpenClawConfig,
+  ) => SessionAccessPolicy | undefined;
 };
+
+type NonAdminCronScope = {
+  agentId: string;
+  actor?: string;
+};
+
+function resolveNonAdminCronScope(
+  agentSessionKey: string | undefined,
+  cfg: OpenClawConfig,
+  resolveAccessPolicy: NonNullable<CronToolDeps["resolveSessionAccessPolicy"]>,
+): NonAdminCronScope | undefined {
+  const accessPolicy = resolveAccessPolicy(agentSessionKey, cfg);
+  if (!accessPolicy || accessPolicy.role !== "user") {
+    return undefined;
+  }
+  const sessionKey = agentSessionKey?.trim();
+  const parsedAgentId = sessionKey ? parseAgentSessionKey(sessionKey)?.agentId?.trim() : undefined;
+  const agentId =
+    parsedAgentId ||
+    (sessionKey ? resolveSessionAgentId({ sessionKey, config: cfg })?.trim() : undefined);
+  if (!agentId) {
+    throw new Error(
+      "Access denied by session accessPolicy: unable to resolve current agent for cron operation",
+    );
+  }
+  return {
+    agentId,
+    actor: accessPolicy.actor?.trim() || undefined,
+  };
+}
+
+function sessionKeyTenant(sessionKey: string): string | undefined {
+  const match = /:tenant:([^:\s]+):/i.exec(sessionKey);
+  return match?.[1]?.trim() || undefined;
+}
+
+function isCronJobOwnedByScope(job: unknown, scope: NonAdminCronScope): boolean {
+  if (!isRecord(job)) {
+    return false;
+  }
+  const jobAgent = typeof job.agentId === "string" ? job.agentId.trim() : "";
+  if (!jobAgent || jobAgent.toLowerCase() !== scope.agentId.toLowerCase()) {
+    return false;
+  }
+  if (typeof job.sessionKey === "string" && job.sessionKey.trim()) {
+    const sk = job.sessionKey.trim();
+    const parsed = parseAgentSessionKey(sk);
+    if (parsed && parsed.agentId.toLowerCase() !== scope.agentId.toLowerCase()) {
+      return false;
+    }
+    const tenant = sessionKeyTenant(sk);
+    if (scope.actor && tenant && tenant.toLowerCase() !== scope.actor.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function assertCronFieldsWithinScope(
+  record: Record<string, unknown>,
+  scope: NonAdminCronScope,
+): void {
+  if ("agentId" in record && record.agentId !== undefined) {
+    if (typeof record.agentId !== "string" || !record.agentId.trim()) {
+      throw new Error("Access denied by session accessPolicy: cannot clear cron job agentId");
+    }
+    if (record.agentId.trim().toLowerCase() !== scope.agentId.toLowerCase()) {
+      throw new Error(
+        `Access denied by session accessPolicy: cron agentId '${record.agentId.trim()}' does not match current agent '${scope.agentId}'`,
+      );
+    }
+  }
+  if ("sessionKey" in record && record.sessionKey !== undefined) {
+    if (typeof record.sessionKey !== "string" || !record.sessionKey.trim()) {
+      throw new Error("Access denied by session accessPolicy: cannot clear cron job sessionKey");
+    }
+    const sk = record.sessionKey.trim();
+    const parsed = parseAgentSessionKey(sk);
+    if (!parsed || parsed.agentId.toLowerCase() !== scope.agentId.toLowerCase()) {
+      throw new Error(
+        `Access denied by session accessPolicy: cron sessionKey must belong to agent '${scope.agentId}'`,
+      );
+    }
+    const tenant = sessionKeyTenant(sk);
+    if (scope.actor && tenant && tenant.toLowerCase() !== scope.actor.toLowerCase()) {
+      throw new Error(
+        "Access denied by session accessPolicy: cron sessionKey does not belong to current user",
+      );
+    }
+  }
+}
+
+function extractCronJobList(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  if (isRecord(raw) && Array.isArray(raw.jobs)) {
+    return raw.jobs;
+  }
+  return [];
+}
+
+async function assertOwnedCronJobId(params: {
+  id: string;
+  scope: NonAdminCronScope;
+  gatewayOpts: GatewayCallOptions;
+  callGateway: GatewayToolCaller;
+}): Promise<void> {
+  const listed = await params.callGateway("cron.list", params.gatewayOpts, {
+    includeDisabled: true,
+  });
+  const jobs = extractCronJobList(listed);
+  const found = jobs.find(
+    (entry) => isRecord(entry) && (entry.id === params.id || entry.jobId === params.id),
+  );
+  if (!found || !isCronJobOwnedByScope(found, params.scope)) {
+    throw new Error(
+      `Access denied by session accessPolicy: cron job '${params.id}' does not belong to agent '${params.scope.agentId}'`,
+    );
+  }
+}
 
 type ChatMessage = {
   role?: unknown;
@@ -298,6 +425,7 @@ function inferDeliveryFromSessionKey(agentSessionKey?: string): CronDelivery | n
 export function createCronTool(opts?: CronToolOptions, deps?: CronToolDeps): AnyAgentTool {
   const callGateway = deps?.callGatewayTool ?? callGatewayTool;
   const resolveCronPolicy = deps?.resolveSessionCronPolicy ?? resolveStoredSessionCronPolicy;
+  const resolveAccessPolicy = deps?.resolveSessionAccessPolicy ?? resolveStoredSessionAccessPolicy;
   const descriptionCronPolicy = opts?.agentSessionKey
     ? resolveCronPolicy(opts.agentSessionKey, loadConfig())
     : undefined;
@@ -373,15 +501,42 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
             : 60_000,
       };
 
+      const cfg = loadConfig();
+      const nonAdminScope = resolveNonAdminCronScope(
+        opts?.agentSessionKey,
+        cfg,
+        resolveAccessPolicy,
+      );
+
       switch (action) {
-        case "status":
-          return jsonResult(await callGateway("cron.status", gatewayOpts, {}));
-        case "list":
-          return jsonResult(
-            await callGateway("cron.list", gatewayOpts, {
-              includeDisabled: Boolean(params.includeDisabled),
-            }),
-          );
+        case "status": {
+          const status = await callGateway("cron.status", gatewayOpts, {});
+          if (nonAdminScope && isRecord(status)) {
+            const listed = await callGateway("cron.list", gatewayOpts, { includeDisabled: true });
+            const ownedCount = extractCronJobList(listed).filter((job) =>
+              isCronJobOwnedByScope(job, nonAdminScope),
+            ).length;
+            return jsonResult({ ...status, jobs: ownedCount });
+          }
+          return jsonResult(status);
+        }
+        case "list": {
+          const listed = await callGateway("cron.list", gatewayOpts, {
+            includeDisabled: Boolean(params.includeDisabled),
+          });
+          if (nonAdminScope) {
+            if (Array.isArray(listed)) {
+              return jsonResult(listed.filter((job) => isCronJobOwnedByScope(job, nonAdminScope)));
+            }
+            if (isRecord(listed) && Array.isArray(listed.jobs)) {
+              return jsonResult({
+                ...listed,
+                jobs: listed.jobs.filter((job) => isCronJobOwnedByScope(job, nonAdminScope)),
+              });
+            }
+          }
+          return jsonResult(listed);
+        }
         case "add": {
           // Flat-params recovery: non-frontier models (e.g. Grok) sometimes flatten
           // job properties to the top level alongside `action` instead of nesting
@@ -439,10 +594,13 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
             throw new Error("job required");
           }
           const job = normalizeCronJobCreate(params.job) ?? params.job;
-          const cfg = loadConfig();
           const cronPolicy = resolveCronPolicy(opts?.agentSessionKey, cfg);
           if (isRecord(job)) {
             applySessionCronPolicy(job, cronPolicy);
+            if (nonAdminScope) {
+              assertCronFieldsWithinScope(job, nonAdminScope);
+              job.agentId = nonAdminScope.agentId;
+            }
           }
           if (job && typeof job === "object") {
             const { mainKey, alias } = resolveMainSessionAlias(cfg);
@@ -582,7 +740,13 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
             throw new Error("patch required");
           }
           const patch = normalizeCronJobPatch(params.patch) ?? params.patch;
-          const cronPolicy = resolveCronPolicy(opts?.agentSessionKey, loadConfig());
+          if (nonAdminScope) {
+            await assertOwnedCronJobId({ id, scope: nonAdminScope, gatewayOpts, callGateway });
+            if (isRecord(patch)) {
+              assertCronFieldsWithinScope(patch, nonAdminScope);
+            }
+          }
+          const cronPolicy = resolveCronPolicy(opts?.agentSessionKey, cfg);
           if (isRecord(patch)) {
             applySessionCronPolicy(patch, cronPolicy, { applyDeliveryDefault: false });
           }
@@ -598,12 +762,18 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
           if (!id) {
             throw new Error("jobId required (id accepted for backward compatibility)");
           }
+          if (nonAdminScope) {
+            await assertOwnedCronJobId({ id, scope: nonAdminScope, gatewayOpts, callGateway });
+          }
           return jsonResult(await callGateway("cron.remove", gatewayOpts, { id }));
         }
         case "run": {
           const id = readStringParam(params, "jobId") ?? readStringParam(params, "id");
           if (!id) {
             throw new Error("jobId required (id accepted for backward compatibility)");
+          }
+          if (nonAdminScope) {
+            await assertOwnedCronJobId({ id, scope: nonAdminScope, gatewayOpts, callGateway });
           }
           const runMode =
             params.runMode === "due" || params.runMode === "force" ? params.runMode : "force";
@@ -614,9 +784,17 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
           if (!id) {
             throw new Error("jobId required (id accepted for backward compatibility)");
           }
+          if (nonAdminScope) {
+            await assertOwnedCronJobId({ id, scope: nonAdminScope, gatewayOpts, callGateway });
+          }
           return jsonResult(await callGateway("cron.runs", gatewayOpts, { id }));
         }
         case "wake": {
+          if (nonAdminScope) {
+            throw new Error(
+              "Access denied by session accessPolicy: non-admin sessions cannot trigger global wake",
+            );
+          }
           const text = readStringParam(params, "text", { required: true });
           const mode =
             params.mode === "now" || params.mode === "next-heartbeat"

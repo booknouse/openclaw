@@ -101,6 +101,38 @@ export const SessionsPatchParamsSchema = Type.Object(
         Type.Null(),
       ]),
     ),
+    accessPolicy: Type.Optional(
+      Type.Union([
+        Type.Object(
+          {
+            version: Type.Optional(Type.Literal(1)),
+            actor: Type.Optional(NonEmptyString),
+            role: Type.Union([Type.Literal("admin"), Type.Literal("user")]),
+            fs: Type.Optional(
+              Type.Object(
+                {
+                  rwRoots: Type.Optional(Type.Array(NonEmptyString, { maxItems: 32 })),
+                  roRoots: Type.Optional(Type.Array(NonEmptyString, { maxItems: 32 })),
+                  denyWriteNames: Type.Optional(Type.Array(NonEmptyString, { maxItems: 32 })),
+                },
+                { additionalProperties: false },
+              ),
+            ),
+            exec: Type.Optional(
+              Type.Object(
+                {
+                  sandbox: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("bwrap")])),
+                  extraRoBinds: Type.Optional(Type.Array(NonEmptyString, { maxItems: 32 })),
+                },
+                { additionalProperties: false },
+              ),
+            ),
+          },
+          { additionalProperties: false },
+        ),
+        Type.Null(),
+      ]),
+    ),
     groupActivation: Type.Optional(
       Type.Union([Type.Literal("mention"), Type.Literal("always"), Type.Null()]),
     ),

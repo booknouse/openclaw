@@ -121,6 +121,8 @@ export type RunEmbeddedPiAgentParams = {
   /** The cost router owns the terminal event while a direct worker may fall back. */
   modelRoutingFallback?: boolean;
   inputProvenance?: InputProvenance;
+  /** Single-turn ephemeral context attached at inference time without persisting to history. */
+  ephemeralContext?: string;
   streamParams?: AgentStreamParams;
   ownerNumbers?: string[];
   enforceFinalTag?: boolean;

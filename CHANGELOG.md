@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.35
+
+### Features & Security
+
+- Gateway/agents: add protocol-level `chat.send` `ephemeralContext` (attached per-turn in `streamFn` without persisting to session JSONL or entering compaction, advertised via `sessions.context` `contextCapabilities.ephemeralContext`).
+- Compaction: skip large (`>= 1024` chars) serialized JSON object/array lines from `protected-context.ts` constraint promotion while retaining identifier extraction, preventing oversized `protected_context_too_large` failures.
+- Access control & sandbox: add control-plane session `accessPolicy` (`sessions.patch` / `sessions.context` with `spawnedBy` inheritance and `bwrapAvailable` capability reporting), enforce multi-root `read`/`write`/`edit`/`apply_patch` path boundaries and protected file write denials (`AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`), wrap non-admin `exec` runs in Linux `bubblewrap` (`bwrap`) isolation (keeping admin direct host execution and stripping internal plugin tokens from exec env), and enforce per-agent/per-tenant `cron` isolation for non-admin sessions across all cron actions.
+
 ## 2026.3.13-cortex.34
 
 ### Fixes

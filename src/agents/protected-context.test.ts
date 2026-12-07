@@ -106,6 +106,28 @@ it("never clips genuine constraints or creates an unusable evidence reference", 
   );
 });
 
+it("does not promote large serialized JSON payload lines into permanent constraints while keeping identifiers", () => {
+  const options = storage();
+  const feengxBlob = JSON.stringify({
+    contextRef: "ctx_" + "a".repeat(40),
+    rule: "不得输出或写入共享资料; Never import/edit files without approval",
+    path: "/workspace/kicad/GD32_485/board.py",
+    padding: "p".repeat(6000),
+  });
+  const messages = Array.from({ length: 10 }, (_, idx) =>
+    user(
+      idx === 0
+        ? `不要修改电源引脚顺序\n${feengxBlob}`
+        : `继续优化布局 #${idx}\n${feengxBlob.replace("a".repeat(40), String(idx).padStart(40, "0"))}`,
+    ),
+  );
+  const result = collectProtectedContext(messages, undefined, options);
+  expect(result).toContain("不要修改电源引脚顺序");
+  expect(result).toContain("/workspace/kicad/GD32_485/board.py");
+  expect(result).not.toContain('"padding"');
+  expect(result.length).toBeLessThan(24_000);
+});
+
 it("can retrieve later evidence lines with the actual file-reading tool", async () => {
   const options = storage();
   const result = collectProtectedContext([user(evidenceText())], undefined, options);

@@ -77,6 +77,21 @@ export type SessionCronPolicy = {
   contextMessagesMax?: number;
 };
 
+export type SessionAccessPolicy = {
+  version?: 1;
+  actor?: string;
+  role: "admin" | "user";
+  fs?: {
+    rwRoots?: string[];
+    roRoots?: string[];
+    denyWriteNames?: string[];
+  };
+  exec?: {
+    sandbox?: "none" | "bwrap";
+    extraRoBinds?: string[];
+  };
+};
+
 export type SessionEntry = {
   /**
    * Last delivered heartbeat payload (used to suppress duplicate heartbeat notifications).
@@ -132,6 +147,8 @@ export type SessionEntry = {
   sendPolicy?: "allow" | "deny";
   /** Session-scoped defaults enforced by the cron tool. */
   cronPolicy?: SessionCronPolicy;
+  /** Session-scoped filesystem and exec isolation policy pushed by the host Server. */
+  accessPolicy?: SessionAccessPolicy;
   queueMode?:
     | "steer"
     | "followup"

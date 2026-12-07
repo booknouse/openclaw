@@ -196,6 +196,7 @@ export function createFollowupRunner(params: {
               skillsSnapshot: queued.run.skillsSnapshot,
               prompt: queued.prompt,
               extraSystemPrompt: queued.run.extraSystemPrompt,
+              ephemeralContext: queued.run.ephemeralContext,
               ownerNumbers: queued.run.ownerNumbers,
               enforceFinalTag: queued.run.enforceFinalTag,
               provider,

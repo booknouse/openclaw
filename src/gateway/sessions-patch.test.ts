@@ -142,6 +142,49 @@ describe("gateway sessions patch", () => {
     expect(entry.cronPolicy).toBeUndefined();
   });
 
+  test("persists and clears a validated session access policy", async () => {
+    const entry = expectPatchOk(
+      await runPatch({
+        patch: {
+          key: MAIN_SESSION_KEY,
+          accessPolicy: {
+            version: 1,
+            actor: "luoshuyang",
+            role: "user",
+            fs: {
+              rwRoots: [
+                "/home/lion/.openclaw/luoshuyang_workspace",
+                "/home/lion/.openclaw/ShareHub",
+              ],
+              roRoots: ["/home/lion/.openclaw/LoongHub"],
+              denyWriteNames: ["AGENTS.md", "TOOLS.md", "HEARTBEAT.md"],
+            },
+            exec: { sandbox: "bwrap" },
+          },
+        },
+      }),
+    );
+    expect(entry.accessPolicy).toEqual({
+      version: 1,
+      actor: "luoshuyang",
+      role: "user",
+      fs: {
+        rwRoots: ["/home/lion/.openclaw/luoshuyang_workspace", "/home/lion/.openclaw/ShareHub"],
+        roRoots: ["/home/lion/.openclaw/LoongHub"],
+        denyWriteNames: ["AGENTS.md", "TOOLS.md", "HEARTBEAT.md"],
+      },
+      exec: { sandbox: "bwrap" },
+    });
+
+    const cleared = expectPatchOk(
+      await runPatch({
+        store: { [MAIN_SESSION_KEY]: entry },
+        patch: { key: MAIN_SESSION_KEY, accessPolicy: null },
+      }),
+    );
+    expect(cleared.accessPolicy).toBeUndefined();
+  });
+
   test("persists thinkingLevel=off (does not clear)", async () => {
     const entry = expectPatchOk(
       await runPatch({

@@ -1,11 +1,17 @@
 import { codingTools, createReadTool, readTool } from "@mariozechner/pi-coding-agent";
 import type { OpenClawConfig } from "../config/config.js";
+import { resolveStateDir } from "../config/paths.js";
 import type { ToolLoopDetectionConfig } from "../config/types.tools.js";
 import { resolveMergedSafeBinProfileFixtures } from "../infra/exec-safe-bin-runtime-policy.js";
 import { logWarn } from "../logger.js";
 import { getPluginToolMeta } from "../plugins/tools.js";
 import { isSubagentSessionKey } from "../routing/session-key.js";
 import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
+import {
+  resolveBwrapSandboxSpec,
+  resolveStoredSessionAccessPolicy,
+  wrapToolWithAccessPolicyGuard,
+} from "./access-policy.js";
 import { resolveAgentConfig } from "./agent-scope.js";
 import { createApplyPatchTool } from "./apply-patch.js";
 import {
@@ -345,6 +351,14 @@ export function createOpenClawCodingTools(options?: {
   const sandboxFsBridge = sandbox?.fsBridge;
   const allowWorkspaceWrites = sandbox?.workspaceAccess !== "ro";
   const workspaceRoot = resolveWorkspaceRoot(options?.workspaceDir);
+  const sessionAccessPolicy = resolveStoredSessionAccessPolicy(
+    options?.sessionKey,
+    options?.config,
+  );
+  const bwrapSandbox = resolveBwrapSandboxSpec({
+    policy: sessionAccessPolicy,
+    stateDir: resolveStateDir(),
+  });
   const workspaceOnly = fsPolicy.workspaceOnly;
   const applyPatchConfig = execConfig.applyPatch;
   // Secure by default: apply_patch is workspace-contained unless explicitly disabled.
@@ -386,6 +400,16 @@ export function createOpenClawCodingTools(options?: {
         modelContextWindowTokens: options?.modelContextWindowTokens,
         imageSanitization,
       });
+      if (sessionAccessPolicy) {
+        return [
+          wrapToolWithAccessPolicyGuard({
+            tool: wrapped,
+            cwd: workspaceRoot,
+            mode: "read",
+            policy: sessionAccessPolicy,
+          }),
+        ];
+      }
       return [workspaceOnly ? wrapToolWorkspaceRootGuard(wrapped, workspaceRoot) : wrapped];
     }
     if (tool.name === "bash" || tool.name === execToolName) {
@@ -395,14 +419,38 @@ export function createOpenClawCodingTools(options?: {
       if (sandboxRoot) {
         return [];
       }
-      const wrapped = createHostWorkspaceWriteTool(workspaceRoot, { workspaceOnly });
+      const wrapped = createHostWorkspaceWriteTool(workspaceRoot, {
+        workspaceOnly: sessionAccessPolicy ? false : workspaceOnly,
+      });
+      if (sessionAccessPolicy) {
+        return [
+          wrapToolWithAccessPolicyGuard({
+            tool: wrapped,
+            cwd: workspaceRoot,
+            mode: "write",
+            policy: sessionAccessPolicy,
+          }),
+        ];
+      }
       return [workspaceOnly ? wrapToolWorkspaceRootGuard(wrapped, workspaceRoot) : wrapped];
     }
     if (tool.name === "edit") {
       if (sandboxRoot) {
         return [];
       }
-      const wrapped = createHostWorkspaceEditTool(workspaceRoot, { workspaceOnly });
+      const wrapped = createHostWorkspaceEditTool(workspaceRoot, {
+        workspaceOnly: sessionAccessPolicy ? false : workspaceOnly,
+      });
+      if (sessionAccessPolicy) {
+        return [
+          wrapToolWithAccessPolicyGuard({
+            tool: wrapped,
+            cwd: workspaceRoot,
+            mode: "write",
+            policy: sessionAccessPolicy,
+          }),
+        ];
+      }
       return [workspaceOnly ? wrapToolWorkspaceRootGuard(wrapped, workspaceRoot) : wrapped];
     }
     return [tool];
@@ -442,12 +490,13 @@ export function createOpenClawCodingTools(options?: {
           env: sandbox.docker.env,
         }
       : undefined,
+    bwrapSandbox: sandbox ? undefined : bwrapSandbox,
   });
   const processTool = createProcessTool({
     cleanupMs: cleanupMsOverride ?? execConfig.cleanupMs,
     scopeKey,
   });
-  const applyPatchTool =
+  const rawApplyPatchTool =
     !applyPatchEnabled || (sandboxRoot && !allowWorkspaceWrites)
       ? null
       : createApplyPatchTool({
@@ -456,8 +505,17 @@ export function createOpenClawCodingTools(options?: {
             sandboxRoot && allowWorkspaceWrites
               ? { root: sandboxRoot, bridge: sandboxFsBridge! }
               : undefined,
-          workspaceOnly: applyPatchWorkspaceOnly,
+          workspaceOnly: sessionAccessPolicy ? false : applyPatchWorkspaceOnly,
         });
+  const applyPatchTool =
+    rawApplyPatchTool && sessionAccessPolicy
+      ? wrapToolWithAccessPolicyGuard({
+          tool: rawApplyPatchTool as unknown as AnyAgentTool,
+          cwd: sandboxRoot ?? workspaceRoot,
+          mode: "apply_patch",
+          policy: sessionAccessPolicy,
+        })
+      : rawApplyPatchTool;
   const tools: AnyAgentTool[] = [
     ...base,
     ...(sandboxRoot

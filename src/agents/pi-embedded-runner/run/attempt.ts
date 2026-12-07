@@ -163,6 +163,7 @@ import {
   selectCompactionTimeoutSnapshot,
   shouldFlagCompactionTimeout,
 } from "./compaction-timeout.js";
+import { wrapStreamFnWithEphemeralContext } from "./ephemeral-context.js";
 import { pruneProcessedHistoryImages } from "./history-image-prune.js";
 import { detectAndLoadPromptImages } from "./images.js";
 import {
@@ -2103,6 +2104,13 @@ export async function runEmbeddedAttempt(
                 `remainingMs=${remainingMs} hardMaxTimeoutMs=${timeoutBudget.hardMaxTimeoutMs}`,
             );
           },
+        });
+      }
+
+      if (params.ephemeralContext) {
+        activeSession.agent.streamFn = wrapStreamFnWithEphemeralContext({
+          baseStreamFn: activeSession.agent.streamFn ?? streamSimple,
+          ephemeralContext: params.ephemeralContext,
         });
       }
 

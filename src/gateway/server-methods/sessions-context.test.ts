@@ -272,6 +272,7 @@ it("reads live compression lock even when the usage snapshot is cached", async (
     );
     expect(busy.backgroundCompaction.state).toBe("running");
     expect(busy.contextCapabilities.rejectIfCompacting).toBe(true);
+    expect(busy.contextCapabilities.ephemeralContext).toBe(true);
   } finally {
     endCompaction(fixture.sessionId, op, "succeeded");
   }

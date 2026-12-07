@@ -9,6 +9,7 @@ import {
 } from "../infra/shell-env.js";
 import { logInfo } from "../logger.js";
 import { parseAgentSessionKey, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
+import { assertBwrapWorkdirAllowed } from "./access-policy.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
@@ -463,7 +464,11 @@ export function createExecTool(
         ? null
         : (explicitTimeoutSec ?? defaultTimeoutSec);
       const getWarningText = () => (warnings.length ? `${warnings.join("\n")}\n\n` : "");
-      const usePty = params.pty === true && !sandbox;
+      const bwrapSandbox = !sandbox ? defaults?.bwrapSandbox : undefined;
+      if (bwrapSandbox) {
+        assertBwrapWorkdirAllowed(workdir, bwrapSandbox);
+      }
+      const usePty = params.pty === true && !sandbox && !bwrapSandbox;
 
       // Preflight: catch a common model failure mode (shell syntax leaking into Python/JS sources)
       // before we execute and burn tokens in cron loops.
@@ -475,6 +480,7 @@ export function createExecTool(
         workdir,
         env,
         sandbox,
+        bwrapSandbox,
         containerWorkdir,
         usePty,
         warnings,

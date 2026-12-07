@@ -40,6 +40,7 @@ export const ChatSendParamsSchema = Type.Object(
     rejectIfCompacting: Type.Optional(Type.Boolean()),
     sessionKey: ChatSendSessionKeyString,
     message: Type.String(),
+    ephemeralContext: Type.Optional(Type.String({ maxLength: 200_000 })),
     thinking: Type.Optional(Type.String()),
     deliver: Type.Optional(Type.Boolean()),
     attachments: Type.Optional(Type.Array(Type.Unknown())),

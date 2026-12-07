@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { normalizeSessionAccessPolicy } from "../agents/access-policy.js";
 import { resolveDefaultAgentId } from "../agents/agent-scope.js";
 import type { ModelCatalogEntry } from "../agents/model-catalog.js";
 import {
@@ -522,6 +523,19 @@ export async function applySessionsPatchToStore(params: {
         return invalid("invalid cronPolicy");
       }
       next.cronPolicy = normalized;
+    }
+  }
+
+  if ("accessPolicy" in patch) {
+    const raw = patch.accessPolicy;
+    if (raw === null) {
+      delete next.accessPolicy;
+    } else if (raw !== undefined) {
+      const normalized = normalizeSessionAccessPolicy(raw);
+      if (!normalized) {
+        return invalid("invalid accessPolicy");
+      }
+      next.accessPolicy = normalized;
     }
   }
 

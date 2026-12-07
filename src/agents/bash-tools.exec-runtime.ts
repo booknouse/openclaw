@@ -7,6 +7,7 @@ import { isDangerousHostEnvVarName } from "../infra/host-env-security.js";
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
 import { enqueueSystemEvent } from "../infra/system-events.js";
 import { scopedHeartbeatWakeOptions } from "../routing/session-key.js";
+import { buildBwrapExecArgs, resolveBwrapBinary, type BwrapSandboxSpec } from "./access-policy.js";
 import type { ProcessSession } from "./bash-process-registry.js";
 import type { ExecToolDetails } from "./bash-tools.exec-types.js";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
@@ -47,6 +48,13 @@ export function sanitizeHostBaseEnv(env: Record<string, string>): Record<string,
       continue;
     }
     if (isDangerousHostEnvVarName(upperKey)) {
+      continue;
+    }
+    if (
+      upperKey.includes("INTERNAL_TOKEN") ||
+      upperKey.includes("PLUGIN_TOKEN") ||
+      /^OPENCLAW_.*TOKEN$/.test(upperKey)
+    ) {
       continue;
     }
     sanitized[key] = value;
@@ -301,6 +309,7 @@ export async function runExecProcess(opts: {
   workdir: string;
   env: Record<string, string>;
   sandbox?: BashSandboxConfig;
+  bwrapSandbox?: BwrapSandboxSpec;
   containerWorkdir?: string | null;
   usePty: boolean;
   warnings: string[];
@@ -427,6 +436,27 @@ export async function runExecProcess(opts: {
     }
     const { shell, args: shellArgs } = getShellConfig();
     const childArgv = [shell, ...shellArgs, execCommand];
+    if (opts.bwrapSandbox) {
+      const bwrapBinary = opts.bwrapSandbox.bwrapBinary || resolveBwrapBinary();
+      if (!bwrapBinary) {
+        throw new Error(
+          "Access denied: session accessPolicy requires bwrap sandbox, but 'bwrap' binary is not available on this host.",
+        );
+      }
+      return {
+        mode: "child" as const,
+        argv: [
+          bwrapBinary,
+          ...buildBwrapExecArgs({
+            spec: { ...opts.bwrapSandbox, bwrapBinary },
+            workdir: opts.workdir,
+            shellArgv: childArgv,
+          }),
+        ],
+        env: shellRuntimeEnv,
+        stdinMode: "pipe-closed" as const,
+      };
+    }
     if (opts.usePty) {
       return {
         mode: "pty" as const,

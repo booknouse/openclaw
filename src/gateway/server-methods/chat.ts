@@ -1182,6 +1182,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       rejectIfCompacting?: boolean;
       sessionKey: string;
       message: string;
+      ephemeralContext?: string;
       thinking?: string;
       deliver?: boolean;
       attachments?: Array<{
@@ -1214,6 +1215,22 @@ export const chatHandlers: GatewayRequestHandlers = {
         errorShape(ErrorCodes.INVALID_REQUEST, sanitizedMessageResult.error),
       );
       return;
+    }
+    let ephemeralContext: string | undefined;
+    if (p.ephemeralContext !== undefined) {
+      const sanitizedEphemeralResult = sanitizeChatSendMessageInput(p.ephemeralContext);
+      if (!sanitizedEphemeralResult.ok) {
+        respond(
+          false,
+          undefined,
+          errorShape(
+            ErrorCodes.INVALID_REQUEST,
+            sanitizedEphemeralResult.error.replace(/^message\b/, "ephemeralContext"),
+          ),
+        );
+        return;
+      }
+      ephemeralContext = sanitizedEphemeralResult.message.trim() || undefined;
     }
     const systemReceiptResult = normalizeOptionalChatSystemReceipt(p.systemProvenanceReceipt);
     if (!systemReceiptResult.ok) {
@@ -1381,6 +1398,7 @@ export const chatHandlers: GatewayRequestHandlers = {
         RawBody: parsedMessage,
         CommandBody: commandBody,
         InputProvenance: systemInputProvenance,
+        EphemeralContext: ephemeralContext,
         SessionKey: sessionKey,
         Provider: INTERNAL_MESSAGE_CHANNEL,
         Surface: INTERNAL_MESSAGE_CHANNEL,

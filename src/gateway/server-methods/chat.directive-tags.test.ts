@@ -1100,3 +1100,55 @@ describe("chat.send abort controller expiration alignment", () => {
     expect(observedDurationMs).toBe(15 * 60_000 + 60_000);
   });
 });
+
+describe("chat.send ephemeralContext forwarding", () => {
+  it("forwards ephemeralContext on MsgContext without embedding it in persisted message fields", async () => {
+    createTranscriptFixture("chat-send-ephemeral-");
+    mockState.finalText = "ok";
+    const context = createChatContext();
+    const respond = vi.fn();
+
+    await runNonStreamingChatSend({
+      context,
+      respond,
+      idempotencyKey: "run-ephemeral-ok",
+      message: "move U1 to left",
+      requestParams: {
+        ephemeralContext: '{"page":"kicad","run_id":"r-1"}',
+      },
+      expectBroadcast: false,
+    });
+
+    expect(respond.mock.calls[0]?.[0]).toBe(true);
+    expect(respond.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ runId: "run-ephemeral-ok" }),
+    );
+    expect(mockState.lastDispatchCtx?.EphemeralContext).toBe('{"page":"kicad","run_id":"r-1"}');
+    expect(mockState.lastDispatchCtx?.Body).toBe("move U1 to left");
+    expect(mockState.lastDispatchCtx?.RawBody).toBe("move U1 to left");
+    expect(mockState.lastDispatchCtx?.BodyForAgent).not.toContain("kicad");
+  });
+
+  it("rejects ephemeralContext containing null bytes", async () => {
+    createTranscriptFixture("chat-send-ephemeral-null-");
+    const context = createChatContext();
+    const respond = vi.fn();
+
+    await chatHandlers["chat.send"]({
+      params: {
+        sessionKey: "main",
+        message: "hello",
+        ephemeralContext: "bad\u0000ctx",
+        idempotencyKey: "run-ephemeral-bad",
+      },
+      respond,
+      req: {} as never,
+      client: null,
+      isWebchatConnect: () => false,
+      context: context as GatewayRequestContext,
+    });
+
+    expect(respond.mock.calls[0]?.[0]).toBe(false);
+    expect(respond.mock.calls[0]?.[2]?.message).toContain("ephemeralContext");
+  });
+});

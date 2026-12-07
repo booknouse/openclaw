@@ -776,4 +776,113 @@ describe("cron tool", () => {
     expect(params?.patch?.sessionTarget).toBe("main");
     expect(params?.patch?.failureAlert).toEqual({ after: 3, cooldownMs: 60_000 });
   });
+
+  it("enforces per-agent cron isolation for non-admin sessions across list/add/update/remove/run/runs/wake", async () => {
+    const userPolicy = () => ({ version: 1 as const, actor: "alice", role: "user" as const });
+    const tool = createCronTool(
+      { agentSessionKey: "agent:alice:tenant:alice:web:conv-1:role:user" },
+      { resolveSessionAccessPolicy: userPolicy },
+    );
+
+    const mixedJobs = {
+      jobs: [
+        {
+          id: "own-1",
+          agentId: "alice",
+          sessionKey: "agent:alice:tenant:alice:web:conv-1:role:user",
+        },
+        { id: "other-1", agentId: "bob", sessionKey: "agent:bob:tenant:bob:web:conv-2:role:user" },
+        { id: "main-1", agentId: "main" },
+        { id: "internal-1" },
+      ],
+    };
+
+    // list only returns own agent's jobs
+    callGatewayMock.mockResolvedValueOnce(mixedJobs);
+    const listRes = await tool.execute("c-list", { action: "list" });
+    expect((listRes.details as { jobs: Array<{ id: string }> }).jobs.map((j) => j.id)).toEqual([
+      "own-1",
+    ]);
+
+    // add rejects targeting another agent or sessionKey
+    await expect(
+      tool.execute("c-add-other", {
+        action: "add",
+        job: { ...buildReminderAgentTurnJob(), agentId: "bob" },
+      }),
+    ).rejects.toThrow(/Access denied/);
+    await expect(
+      tool.execute("c-add-sk", {
+        action: "add",
+        job: {
+          ...buildReminderAgentTurnJob(),
+          sessionKey: "agent:alice:tenant:bob:web:conv-x:role:user",
+        },
+      }),
+    ).rejects.toThrow(/Access denied/);
+
+    // update/remove/run/runs reject other-agent and main/internal jobs
+    for (const [action, extra] of [
+      ["update", { patch: { enabled: false } }],
+      ["remove", {}],
+      ["run", {}],
+      ["runs", {}],
+    ] as const) {
+      callGatewayMock.mockResolvedValueOnce(mixedJobs);
+      await expect(
+        tool.execute(`c-deny-${action}`, { action, jobId: "other-1", ...extra }),
+      ).rejects.toThrow(/Access denied/);
+
+      callGatewayMock.mockResolvedValueOnce(mixedJobs);
+      await expect(
+        tool.execute(`c-deny-main-${action}`, { action, jobId: "main-1", ...extra }),
+      ).rejects.toThrow(/Access denied/);
+    }
+
+    // update allows own job when agentId is not reassigned
+    callGatewayMock.mockResolvedValueOnce(mixedJobs).mockResolvedValueOnce({ ok: true });
+    await tool.execute("c-update-own", {
+      action: "update",
+      jobId: "own-1",
+      patch: { enabled: false },
+    });
+    expect(callGatewayMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        method: "cron.update",
+        params: expect.objectContaining({ id: "own-1" }),
+      }),
+    );
+
+    // update rejects reassigning own job to another agent or clearing ownership fields
+    callGatewayMock.mockResolvedValueOnce(mixedJobs);
+    await expect(
+      tool.execute("c-reassign", {
+        action: "update",
+        jobId: "own-1",
+        patch: { agentId: "bob" },
+      }),
+    ).rejects.toThrow(/Access denied/);
+    callGatewayMock.mockResolvedValueOnce(mixedJobs);
+    await expect(
+      tool.execute("c-clear-sk", {
+        action: "update",
+        jobId: "own-1",
+        patch: { sessionKey: null },
+      }),
+    ).rejects.toThrow(/Access denied/);
+
+    // wake is denied for non-admin
+    await expect(tool.execute("c-wake", { action: "wake", text: "ping" })).rejects.toThrow(
+      /Access denied/,
+    );
+
+    // admin retains unrestricted cron access
+    const adminTool = createCronTool(
+      { agentSessionKey: "agent:admin:tenant:admin:web:conv-admin:role:user" },
+      { resolveSessionAccessPolicy: () => ({ version: 1, actor: "admin", role: "admin" }) },
+    );
+    callGatewayMock.mockResolvedValueOnce(mixedJobs);
+    const adminList = await adminTool.execute("c-admin-list", { action: "list" });
+    expect((adminList.details as { jobs: unknown[] }).jobs).toHaveLength(4);
+  });
 });

@@ -5,6 +5,7 @@ import {
   estimateTokens,
   serializeConversation,
 } from "@mariozechner/pi-coding-agent";
+import { resolveBwrapBinary } from "../../agents/access-policy.js";
 import {
   getBackgroundCompactionJob,
   getBackgroundCompactionStatus,
@@ -64,7 +65,17 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
   if (!entry?.sessionId) {
     respond(
       true,
-      { exists: false, backgroundCompaction: { enabled, mode, state: "idle" } },
+      {
+        exists: false,
+        contextCapabilities: {
+          statusVersion: 1,
+          rejectIfCompacting: true,
+          ephemeralContext: true,
+          accessPolicy: true,
+          bwrapAvailable: resolveBwrapBinary() !== null,
+        },
+        backgroundCompaction: { enabled, mode, state: "idle" },
+      },
       undefined,
     );
     return;
@@ -89,7 +100,13 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
         usedTokens: 0,
         contextTokens: budget,
         compaction: getCompactionStatus(entry.sessionId),
-        contextCapabilities: { statusVersion: 1, rejectIfCompacting: true },
+        contextCapabilities: {
+          statusVersion: 1,
+          rejectIfCompacting: true,
+          ephemeralContext: true,
+          accessPolicy: true,
+          bwrapAvailable: resolveBwrapBinary() !== null,
+        },
         observedAt: new Date().toISOString(),
         source: "context_estimate",
         backgroundCompaction: { enabled, mode, state: "idle" },
@@ -118,7 +135,13 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
         running,
         contextTokens: budget,
         compaction,
-        contextCapabilities: { statusVersion: 1, rejectIfCompacting: true },
+        contextCapabilities: {
+          statusVersion: 1,
+          rejectIfCompacting: true,
+          ephemeralContext: true,
+          accessPolicy: true,
+          bwrapAvailable: resolveBwrapBinary() !== null,
+        },
         runtimeSafety: {
           version: 1,
           transcriptBytes,

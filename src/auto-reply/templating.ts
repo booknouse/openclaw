@@ -120,6 +120,8 @@ export type MsgContext = {
   UntrustedContext?: string[];
   /** System-attached provenance for the current inbound message. */
   InputProvenance?: InputProvenance;
+  /** Single-turn ephemeral context attached at inference time without persisting to history. */
+  EphemeralContext?: string;
   /** Explicit owner allowlist overrides (trusted, configuration-derived). */
   OwnerAllowFrom?: Array<string | number>;
   SenderName?: string;
