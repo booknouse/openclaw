@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.36
+
+### Fixes
+
+- Agents/cron: rewrite global pagination metadata (`total`, `offset`, `hasMore`, `nextOffset`) on filtered `cron.list` responses and scope `cron.status` (`nextWakeAtMs`, strip `storePath`) for non-admin sessions so no cross-tenant job counts or host paths leak.
+
 ## 2026.3.13-cortex.35
 
 ### Features & Security

@@ -513,10 +513,26 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
           const status = await callGateway("cron.status", gatewayOpts, {});
           if (nonAdminScope && isRecord(status)) {
             const listed = await callGateway("cron.list", gatewayOpts, { includeDisabled: true });
-            const ownedCount = extractCronJobList(listed).filter((job) =>
+            const ownedJobs = extractCronJobList(listed).filter((job) =>
               isCronJobOwnedByScope(job, nonAdminScope),
-            ).length;
-            return jsonResult({ ...status, jobs: ownedCount });
+            );
+            let nextWake: number | null = null;
+            for (const job of ownedJobs) {
+              if (!isRecord(job) || job.enabled === false) {
+                continue;
+              }
+              const state = isRecord(job.state) ? job.state : undefined;
+              const nextRunAtMs = state?.nextRunAtMs;
+              if (typeof nextRunAtMs === "number" && Number.isFinite(nextRunAtMs)) {
+                nextWake = nextWake === null ? nextRunAtMs : Math.min(nextWake, nextRunAtMs);
+              }
+            }
+            const scopedStatus: Record<string, unknown> = { ...status, jobs: ownedJobs.length };
+            delete scopedStatus.storePath;
+            if ("nextWakeAtMs" in status) {
+              scopedStatus.nextWakeAtMs = status.enabled === false ? null : nextWake;
+            }
+            return jsonResult(scopedStatus);
           }
           return jsonResult(status);
         }
@@ -529,9 +545,16 @@ Use jobId as the canonical identifier; id is accepted for compatibility. Use con
               return jsonResult(listed.filter((job) => isCronJobOwnedByScope(job, nonAdminScope)));
             }
             if (isRecord(listed) && Array.isArray(listed.jobs)) {
+              const filtered = listed.jobs.filter((job) =>
+                isCronJobOwnedByScope(job, nonAdminScope),
+              );
               return jsonResult({
                 ...listed,
-                jobs: listed.jobs.filter((job) => isCronJobOwnedByScope(job, nonAdminScope)),
+                jobs: filtered,
+                ...(typeof listed.total === "number" ? { total: filtered.length } : {}),
+                ...(typeof listed.offset === "number" ? { offset: 0 } : {}),
+                ...(typeof listed.hasMore === "boolean" ? { hasMore: false } : {}),
+                ...("nextOffset" in listed ? { nextOffset: null } : {}),
               });
             }
           }

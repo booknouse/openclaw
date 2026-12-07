@@ -790,19 +790,57 @@ describe("cron tool", () => {
           id: "own-1",
           agentId: "alice",
           sessionKey: "agent:alice:tenant:alice:web:conv-1:role:user",
+          enabled: true,
+          state: { nextRunAtMs: 5000 },
         },
-        { id: "other-1", agentId: "bob", sessionKey: "agent:bob:tenant:bob:web:conv-2:role:user" },
-        { id: "main-1", agentId: "main" },
+        {
+          id: "other-1",
+          agentId: "bob",
+          sessionKey: "agent:bob:tenant:bob:web:conv-2:role:user",
+          enabled: true,
+          state: { nextRunAtMs: 1000 },
+        },
+        { id: "main-1", agentId: "main", enabled: true, state: { nextRunAtMs: 2000 } },
         { id: "internal-1" },
       ],
+      total: 4,
+      offset: 1,
+      limit: 50,
+      hasMore: true,
+      nextOffset: 2,
     };
 
-    // list only returns own agent's jobs
+    // list only returns own agent's jobs and rewrites global pagination metadata
     callGatewayMock.mockResolvedValueOnce(mixedJobs);
-    const listRes = await tool.execute("c-list", { action: "list" });
-    expect((listRes.details as { jobs: Array<{ id: string }> }).jobs.map((j) => j.id)).toEqual([
-      "own-1",
-    ]);
+    const listRes = await tool.execute("c-list", { action: "list", includeDisabled: true });
+    const listDetails = listRes.details as {
+      jobs: Array<{ id: string }>;
+      total: number;
+      offset: number;
+      hasMore: boolean;
+      nextOffset: number | null;
+    };
+    expect(listDetails.jobs.map((j) => j.id)).toEqual(["own-1"]);
+    expect(listDetails.total).toBe(1);
+    expect(listDetails.offset).toBe(0);
+    expect(listDetails.hasMore).toBe(false);
+    expect(listDetails.nextOffset).toBeNull();
+
+    // status scopes job count + nextWakeAtMs and strips host storePath
+    callGatewayMock
+      .mockResolvedValueOnce({
+        enabled: true,
+        storePath: "/home/lion/.openclaw/cron/jobs.json",
+        jobs: 4,
+        nextWakeAtMs: 1000,
+      })
+      .mockResolvedValueOnce(mixedJobs);
+    const statusRes = await tool.execute("c-status", { action: "status" });
+    expect(statusRes.details).toEqual({
+      enabled: true,
+      jobs: 1,
+      nextWakeAtMs: 5000,
+    });
 
     // add rejects targeting another agent or sessionKey
     await expect(
