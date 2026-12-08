@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { getShellConfig } from "../../agents/shell-utils.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { createChildAdapter } from "./adapters/child.js";
+import { createExecWorkerAdapter } from "./adapters/exec-worker.js";
 import { createPtyAdapter } from "./adapters/pty.js";
 import { createRunRegistry } from "./registry.js";
 import type {
@@ -117,32 +118,44 @@ export function createProcessSupervisor(): ProcessSupervisor {
     };
 
     try {
-      if (input.mode === "child" && input.argv.length === 0) {
+      if ((input.mode === "child" || input.mode === "exec-worker") && input.argv.length === 0) {
         throw new Error("spawn argv cannot be empty");
       }
       const adapter =
-        input.mode === "pty"
-          ? await (async () => {
-              const { shell, args: shellArgs } = getShellConfig();
-              const ptyCommand = input.ptyCommand.trim();
-              if (!ptyCommand) {
-                throw new Error("PTY command cannot be empty");
-              }
-              return await createPtyAdapter({
-                shell,
-                args: [...shellArgs, ptyCommand],
-                cwd: input.cwd,
-                env: input.env,
-              });
-            })()
-          : await createChildAdapter({
-              argv: input.argv,
-              cwd: input.cwd,
-              env: input.env,
-              windowsVerbatimArguments: input.windowsVerbatimArguments,
+        input.mode === "exec-worker"
+          ? await createExecWorkerAdapter({
+              socketPath: input.socketPath,
+              runId,
+              shellArgv: input.argv,
+              workdir: input.cwd ?? process.cwd(),
+              env: input.workerEnv,
+              spec: input.spec,
               input: input.input,
               stdinMode: input.stdinMode,
-            });
+              timeoutMs: overallTimeoutMs,
+            })
+          : input.mode === "pty"
+            ? await (async () => {
+                const { shell, args: shellArgs } = getShellConfig();
+                const ptyCommand = input.ptyCommand.trim();
+                if (!ptyCommand) {
+                  throw new Error("PTY command cannot be empty");
+                }
+                return await createPtyAdapter({
+                  shell,
+                  args: [...shellArgs, ptyCommand],
+                  cwd: input.cwd,
+                  env: input.env,
+                });
+              })()
+            : await createChildAdapter({
+                argv: input.argv,
+                cwd: input.cwd,
+                env: input.env,
+                windowsVerbatimArguments: input.windowsVerbatimArguments,
+                input: input.input,
+                stdinMode: input.stdinMode,
+              });
 
       registry.updateState(runId, "running", { pid: adapter.pid });
 

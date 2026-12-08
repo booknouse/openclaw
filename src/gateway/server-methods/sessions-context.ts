@@ -5,7 +5,6 @@ import {
   estimateTokens,
   serializeConversation,
 } from "@mariozechner/pi-coding-agent";
-import { resolveBwrapBinary } from "../../agents/access-policy.js";
 import {
   getBackgroundCompactionJob,
   getBackgroundCompactionStatus,
@@ -17,6 +16,7 @@ import {
 } from "../../agents/background-compaction.js";
 import { compactionModelReference } from "../../agents/compaction-model-config.js";
 import { getCompactionStatus } from "../../agents/compaction-status.js";
+import { resolveBwrapRuntimeAvailable } from "../../agents/exec-worker-client.js";
 import { getNativeCompactionFailure } from "../../agents/native-compaction-state.js";
 import { isEmbeddedPiRunActive } from "../../agents/pi-embedded.js";
 import {
@@ -62,6 +62,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
     : compactionModelReference(cfg.agents?.defaults?.compaction) && (!engine || engine === "legacy")
       ? "on-demand"
       : "disabled";
+  const bwrapAvailable = await resolveBwrapRuntimeAvailable();
   if (!entry?.sessionId) {
     respond(
       true,
@@ -72,7 +73,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
           rejectIfCompacting: true,
           ephemeralContext: true,
           accessPolicy: true,
-          bwrapAvailable: resolveBwrapBinary() !== null,
+          bwrapAvailable,
         },
         backgroundCompaction: { enabled, mode, state: "idle" },
       },
@@ -105,7 +106,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
           rejectIfCompacting: true,
           ephemeralContext: true,
           accessPolicy: true,
-          bwrapAvailable: resolveBwrapBinary() !== null,
+          bwrapAvailable,
         },
         observedAt: new Date().toISOString(),
         source: "context_estimate",
@@ -140,7 +141,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
           rejectIfCompacting: true,
           ephemeralContext: true,
           accessPolicy: true,
-          bwrapAvailable: resolveBwrapBinary() !== null,
+          bwrapAvailable,
         },
         runtimeSafety: {
           version: 1,

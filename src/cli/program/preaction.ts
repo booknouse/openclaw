@@ -36,7 +36,13 @@ const PLUGIN_REQUIRED_COMMANDS = new Set([
   "status",
   "health",
 ]);
-const CONFIG_GUARD_BYPASS_COMMANDS = new Set(["backup", "doctor", "completion", "secrets"]);
+const CONFIG_GUARD_BYPASS_COMMANDS = new Set([
+  "backup",
+  "doctor",
+  "completion",
+  "secrets",
+  "exec-worker",
+]);
 const JSON_PARSE_ONLY_COMMANDS = new Set(["config set"]);
 let configGuardModulePromise: Promise<typeof import("./config-guard.js")> | undefined;
 let pluginRegistryModulePromise: Promise<typeof import("../plugin-registry.js")> | undefined;
@@ -110,6 +116,7 @@ export function registerPreActionHooks(program: Command, programVersion: string)
       isTruthyEnvValue(process.env.OPENCLAW_HIDE_BANNER) ||
       commandPath[0] === "update" ||
       commandPath[0] === "completion" ||
+      commandPath[0] === "exec-worker" ||
       (commandPath[0] === "plugins" && commandPath[1] === "update");
     if (!hideBanner) {
       emitCliBanner(programVersion);

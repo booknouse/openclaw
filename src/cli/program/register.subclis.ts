@@ -61,6 +61,15 @@ const entries: SubCliEntry[] = [
     },
   },
   {
+    name: "exec-worker",
+    description: "Run the credential-free bwrap exec worker daemon over a Unix domain socket",
+    hasSubcommands: false,
+    register: async (program) => {
+      const mod = await import("../exec-worker-cli.js");
+      mod.registerExecWorkerCli(program);
+    },
+  },
+  {
     name: "daemon",
     description: "Gateway service (legacy alias)",
     hasSubcommands: true,

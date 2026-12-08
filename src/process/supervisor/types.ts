@@ -45,7 +45,7 @@ export type ManagedRun = {
   cancel: (reason?: TerminationReason) => void;
 };
 
-export type SpawnMode = "child" | "pty";
+export type SpawnMode = "child" | "pty" | "exec-worker";
 
 export type ManagedRunStdin = {
   write: (data: string, cb?: (err?: Error | null) => void) => void;
@@ -95,7 +95,24 @@ type SpawnPtyInput = SpawnBaseInput & {
   ptyCommand: string;
 };
 
-export type SpawnInput = SpawnChildInput | SpawnPtyInput;
+type SpawnExecWorkerInput = SpawnBaseInput & {
+  mode: "exec-worker";
+  socketPath: string;
+  argv: string[];
+  workerEnv: Record<string, string>;
+  spec: {
+    rwRoots: string[];
+    roRoots: string[];
+    denyWriteNames: string[];
+    extraRoBinds: string[];
+    workspaceBaseDir?: string;
+    venvMode?: "rw" | "ro";
+  };
+  input?: string;
+  stdinMode?: "pipe-open" | "pipe-closed";
+};
+
+export type SpawnInput = SpawnChildInput | SpawnPtyInput | SpawnExecWorkerInput;
 
 export interface ProcessSupervisor {
   spawn(input: SpawnInput): Promise<ManagedRun>;

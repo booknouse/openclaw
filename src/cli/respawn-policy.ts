@@ -1,5 +1,5 @@
-import { hasHelpOrVersion } from "./argv.js";
+import { getPrimaryCommand, hasHelpOrVersion } from "./argv.js";
 
 export function shouldSkipRespawnForArgv(argv: string[]): boolean {
-  return hasHelpOrVersion(argv);
+  return hasHelpOrVersion(argv) || getPrimaryCommand(argv) === "exec-worker";
 }

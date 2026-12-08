@@ -479,6 +479,7 @@ export function createExecTool(
         execCommand: execCommandOverride,
         workdir,
         env,
+        explicitEnv: params.env,
         sandbox,
         bwrapSandbox,
         containerWorkdir,

@@ -2,6 +2,13 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.37
+
+### Features & Security
+
+- Agents/sandbox: add credential-free `openclaw exec-worker` UDS daemon (`--socket`, `--max-concurrent`, `--venv-mode rw|ro`) with zero-config CLI fast-path (~125ms startup without `openclaw.json`/`.env`/plugins) so OpenClaw Gateway can run under default Docker AppArmor/seccomp profiles while routing non-admin `bwrap` executions to an isolated worker container.
+- Agents/exec: wire `exec-worker` into `ProcessSupervisor` (`adapters/exec-worker.ts`), strictly allowlist inherited Gateway and worker host environment variables (zero Gateway tokens/API keys/`OPENCLAW_STATE_DIR` leak), probe worker health dynamically in `sessions.context` (`bwrapAvailable`), enforce fail-closed rejection when the worker is unreachable, and add Docker-compatible `bwrap` mounts (`--tmpfs /var/tmp`, isolated `$HOME/.cache` & `$HOME/.config`, decoupled `OPENCLAW_WORKSPACE_BASE_DIR` `.venv` lookup).
+
 ## 2026.3.13-cortex.36
 
 ### Fixes

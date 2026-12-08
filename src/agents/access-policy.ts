@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,53 +5,26 @@ import type { OpenClawConfig } from "../config/config.js";
 import { loadSessionStore, resolveStorePath } from "../config/sessions.js";
 import type { SessionAccessPolicy } from "../config/sessions/types.js";
 import { resolveSessionAgentId } from "./agent-scope.js";
+import {
+  assertBwrapWorkdirAllowed,
+  buildBwrapExecArgs,
+  resetBwrapBinaryCacheForTest,
+  resolveBwrapBinary,
+  type BwrapSandboxSpec,
+} from "./bwrap-sandbox.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { resolveInternalSessionKey, resolveMainSessionAlias } from "./tools/sessions-helpers.js";
 
-export type BwrapSandboxSpec = {
-  bwrapBinary: string;
-  rwRoots: string[];
-  roRoots: string[];
-  denyWriteNames: string[];
-  extraRoBinds: string[];
-  stateDir?: string;
+export {
+  assertBwrapWorkdirAllowed,
+  buildBwrapExecArgs,
+  resetBwrapBinaryCacheForTest,
+  resolveBwrapBinary,
+  type BwrapSandboxSpec,
 };
 
 const DEFAULT_DENY_WRITE_NAMES = ["AGENTS.md", "TOOLS.md", "HEARTBEAT.md"];
 const ALWAYS_DENY_SENSITIVE_NAMES = new Set(["openclaw.json"]);
-const SYSTEM_TOP_LEVEL_ENTRIES = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
-
-let cachedBwrapPath: string | null | undefined = undefined;
-
-export function resolveBwrapBinary(): string | null {
-  if (cachedBwrapPath !== undefined) {
-    return cachedBwrapPath;
-  }
-  if (process.platform !== "linux") {
-    cachedBwrapPath = null;
-    return null;
-  }
-  const candidates = ["/usr/bin/bwrap", "/bin/bwrap", "bwrap"];
-  for (const candidate of candidates) {
-    if (candidate.startsWith("/") && !fs.existsSync(candidate)) {
-      continue;
-    }
-    const probe = spawnSync(candidate, ["--version"], {
-      stdio: "ignore",
-      timeout: 2000,
-    });
-    if (probe.status === 0) {
-      cachedBwrapPath = candidate;
-      return candidate;
-    }
-  }
-  cachedBwrapPath = null;
-  return null;
-}
-
-export function resetBwrapBinaryCacheForTest(): void {
-  cachedBwrapPath = undefined;
-}
 
 function hasControlChars(value: string): boolean {
   return value.includes("\0") || value.includes("\r") || value.includes("\n");
@@ -388,6 +360,8 @@ export function wrapToolWithAccessPolicyGuard(params: {
 export function resolveBwrapSandboxSpec(params: {
   policy?: SessionAccessPolicy;
   stateDir?: string;
+  workspaceBaseDir?: string;
+  venvMode?: "rw" | "ro";
 }): BwrapSandboxSpec | undefined {
   const policy = params.policy;
   if (!policy || policy.role === "admin") {
@@ -403,146 +377,7 @@ export function resolveBwrapSandboxSpec(params: {
     denyWriteNames: policy.fs?.denyWriteNames ?? DEFAULT_DENY_WRITE_NAMES,
     extraRoBinds: policy.exec?.extraRoBinds ?? [],
     stateDir: params.stateDir,
+    workspaceBaseDir: params.workspaceBaseDir,
+    venvMode: params.venvMode,
   };
-}
-
-function appendSystemPathBind(args: string[], systemPath: string): void {
-  try {
-    const stat = fs.lstatSync(systemPath);
-    if (stat.isSymbolicLink()) {
-      const target = fs.readlinkSync(systemPath);
-      args.push("--symlink", target, systemPath);
-    } else if (stat.isDirectory()) {
-      args.push("--ro-bind", systemPath, systemPath);
-    }
-  } catch {
-    // Path absent on this distro; skip.
-  }
-}
-
-export function assertBwrapWorkdirAllowed(workdir: string, spec: BwrapSandboxSpec): string {
-  const resolvedWorkdir = resolveRealPathAllowMissing(workdir);
-  const allowedRoots = expandRootVariants([...spec.rwRoots, ...spec.roRoots]);
-  if (
-    allowedRoots.length === 0 ||
-    !allowedRoots.some((root) => isPathWithinRoot(resolvedWorkdir, root))
-  ) {
-    throw new Error(
-      `Access denied by session accessPolicy: exec workdir '${workdir}' is outside allowed roots.`,
-    );
-  }
-  return resolvedWorkdir;
-}
-
-export function buildBwrapExecArgs(params: {
-  spec: BwrapSandboxSpec;
-  workdir: string;
-  shellArgv: string[];
-}): string[] {
-  const resolvedWorkdir = assertBwrapWorkdirAllowed(params.workdir, params.spec);
-  const args: string[] = ["--die-with-parent"];
-
-  for (const entry of SYSTEM_TOP_LEVEL_ENTRIES) {
-    appendSystemPathBind(args, entry);
-  }
-
-  // If /etc/resolv.conf symlinks into /run/... (systemd-resolved), bind its parent read-only for DNS.
-  try {
-    const resolvStat = fs.lstatSync("/etc/resolv.conf");
-    if (resolvStat.isSymbolicLink()) {
-      const resolvedResolv = fs.realpathSync("/etc/resolv.conf");
-      if (resolvedResolv.startsWith("/run/")) {
-        const resolvDir = path.dirname(resolvedResolv);
-        args.push("--ro-bind", resolvDir, resolvDir);
-      }
-    }
-  } catch {
-    // Best-effort DNS symlink resolution.
-  }
-
-  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
-
-  // Standard read-only toolchains if present on host (never mount /opt/OpenClaw or /opt/LoongX root).
-  const autoRoDirs = ["/opt/brainx", "/opt/nvidia", "/opt/cargo", "/opt/rustup"];
-  const boundRo = new Set<string>();
-  const addRoBind = (candidate: string) => {
-    const resolved = path.resolve(candidate);
-    if (boundRo.has(resolved) || !fs.existsSync(resolved)) {
-      return;
-    }
-    boundRo.add(resolved);
-    args.push("--ro-bind", resolved, resolved);
-  };
-  for (const dir of autoRoDirs) {
-    addRoBind(dir);
-  }
-  for (const extra of params.spec.extraRoBinds) {
-    addRoBind(extra);
-  }
-
-  const boundRw = new Set<string>();
-  const addRwBind = (candidate: string) => {
-    const resolved = path.resolve(candidate);
-    if (boundRw.has(resolved) || !fs.existsSync(resolved)) {
-      return;
-    }
-    boundRw.add(resolved);
-    args.push("--bind", resolved, resolved);
-  };
-
-  // Allow configured shared Python venv inside OpenClaw stateDir without exposing stateDir root/openclaw.json.
-  if (params.spec.stateDir) {
-    const sharedVenv = path.join(path.resolve(params.spec.stateDir), ".venv");
-    if (fs.existsSync(sharedVenv)) {
-      addRwBind(sharedVenv);
-    }
-    const npmGlobal = path.join(path.resolve(params.spec.stateDir), "..", ".npm-global");
-    if (fs.existsSync(npmGlobal)) {
-      addRoBind(npmGlobal);
-    }
-  }
-
-  for (const rwRoot of params.spec.rwRoots) {
-    addRwBind(rwRoot);
-    try {
-      const realRoot = fs.realpathSync(rwRoot);
-      if (realRoot !== path.resolve(rwRoot)) {
-        addRwBind(realRoot);
-      }
-    } catch {
-      // Ignore missing root.
-    }
-  }
-  for (const roRoot of params.spec.roRoots) {
-    addRoBind(roRoot);
-    try {
-      const realRoot = fs.realpathSync(roRoot);
-      if (realRoot !== path.resolve(roRoot)) {
-        addRoBind(realRoot);
-      }
-    } catch {
-      // Ignore missing root.
-    }
-  }
-
-  // Kernel-enforced read-only overlay for protected control files inside writable roots.
-  for (const rwRoot of boundRw) {
-    for (const fileName of params.spec.denyWriteNames) {
-      const targetFile = path.join(rwRoot, fileName);
-      try {
-        const stat = fs.lstatSync(targetFile);
-        if (stat.isFile() && !stat.isSymbolicLink()) {
-          args.push("--ro-bind", targetFile, targetFile);
-        }
-      } catch {
-        // Control file does not exist in this root.
-      }
-    }
-  }
-
-  const chdirTarget = fs.existsSync(params.workdir)
-    ? path.resolve(params.workdir)
-    : resolvedWorkdir;
-  args.push("--chdir", chdirTarget, "--", ...params.shellArgv);
-  return args;
 }

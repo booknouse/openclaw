@@ -1,0 +1,416 @@
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { SessionAccessPolicy } from "../config/sessions/types.js";
+import { resolveBwrapBinary, resolveBwrapSandboxSpec } from "./access-policy.js";
+import { runExecProcess, sanitizeHostBaseEnv } from "./bash-tools.exec-runtime.js";
+import {
+  probeExecWorkerAvailability,
+  resetExecWorkerProbeCacheForTest,
+  resolveBwrapRuntimeAvailable,
+  sanitizeExecWorkerEnv,
+} from "./exec-worker-client.js";
+import {
+  createNdjsonLineParser,
+  encodeWorkerFrame,
+  validateExecWorkerExecRequest,
+} from "./exec-worker-protocol.js";
+import { startExecWorkerServer, type ExecWorkerServerHandle } from "./exec-worker-server.js";
+
+const tempDirs: string[] = [];
+const workers: ExecWorkerServerHandle[] = [];
+const originalSocketEnv = process.env.OPENCLAW_EXEC_WORKER_SOCKET;
+const originalVenvModeEnv = process.env.OPENCLAW_EXEC_WORKER_VENV_MODE;
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  if (originalSocketEnv === undefined) {
+    delete process.env.OPENCLAW_EXEC_WORKER_SOCKET;
+  } else {
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = originalSocketEnv;
+  }
+  if (originalVenvModeEnv === undefined) {
+    delete process.env.OPENCLAW_EXEC_WORKER_VENV_MODE;
+  } else {
+    process.env.OPENCLAW_EXEC_WORKER_VENV_MODE = originalVenvModeEnv;
+  }
+  resetExecWorkerProbeCacheForTest();
+
+  for (const handle of workers.splice(0)) {
+    await handle.close();
+  }
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("exec-worker protocol & environment sanitization", () => {
+  it("strictly allowlists inherited Gateway env and strips all secrets", () => {
+    const clean = sanitizeExecWorkerEnv({
+      inheritedEnv: {
+        PATH: "/home/lion/.openclaw/.venv/bin:/usr/bin:/bin",
+        LANG: "en_US.UTF-8",
+        LC_ALL: "C.UTF-8",
+        TZ: "Asia/Shanghai",
+        PIP_INDEX_URL: "https://pypi.internal/simple",
+        OPENCLAW_GATEWAY_TOKEN: "gw-secret",
+        OPENCLAW_STATE_DIR: "/home/lion/.openclaw-state",
+        OPENCLAW_EXEC_WORKER_SOCKET: "/run/openclaw-exec-worker/worker.sock",
+        OPENAI_API_KEY: "sk-openai",
+        DASHSCOPE_API_KEY: "sk-dashscope",
+        MINIO_SECRET_KEY: "minio-secret",
+        PGPASSWORD: "pg-secret",
+        LD_PRELOAD: "/tmp/evil.so",
+        UNLISTED_GATEWAY_VAR: "do-not-forward",
+      },
+      explicitEnv: {
+        USER_REPORT_DATE: "2026-12-08",
+        PATH: "/tmp/hijack",
+        LD_PRELOAD: "/tmp/evil2.so",
+        OPENCLAW_CONFIG_PATH: "/tmp/override.json",
+      },
+    });
+
+    expect(clean.PATH).toBe("/home/lion/.openclaw/.venv/bin:/usr/bin:/bin");
+    expect(clean.LANG).toBe("en_US.UTF-8");
+    expect(clean.LC_ALL).toBe("C.UTF-8");
+    expect(clean.TZ).toBe("Asia/Shanghai");
+    expect(clean.PIP_INDEX_URL).toBe("https://pypi.internal/simple");
+    expect(clean.USER_REPORT_DATE).toBe("2026-12-08");
+    expect(clean.OPENCLAW_SHELL).toBe("exec");
+
+    expect(clean.OPENCLAW_GATEWAY_TOKEN).toBeUndefined();
+    expect(clean.OPENCLAW_STATE_DIR).toBeUndefined();
+    expect(clean.OPENCLAW_EXEC_WORKER_SOCKET).toBeUndefined();
+    expect(clean.OPENCLAW_CONFIG_PATH).toBeUndefined();
+    expect(clean.OPENAI_API_KEY).toBeUndefined();
+    expect(clean.DASHSCOPE_API_KEY).toBeUndefined();
+    expect(clean.MINIO_SECRET_KEY).toBeUndefined();
+    expect(clean.PGPASSWORD).toBeUndefined();
+    expect(clean.LD_PRELOAD).toBeUndefined();
+    expect(clean.UNLISTED_GATEWAY_VAR).toBeUndefined();
+  });
+
+  it("validates exec requests fail-closed", () => {
+    const valid = validateExecWorkerExecRequest({
+      type: "exec",
+      version: 1,
+      runId: "run-1",
+      shellArgv: ["/bin/sh", "-c", "echo hi"],
+      workdir: "/home/lion/.openclaw/alice_workspace",
+      env: { LANG: "C.UTF-8" },
+      spec: {
+        rwRoots: ["/home/lion/.openclaw/alice_workspace"],
+        roRoots: ["/home/lion/.openclaw/LoongHub"],
+        denyWriteNames: ["AGENTS.md"],
+        extraRoBinds: [],
+      },
+    });
+    expect(valid).not.toBeNull();
+
+    // Missing rwRoots and roRoots
+    expect(
+      validateExecWorkerExecRequest({
+        type: "exec",
+        runId: "run-2",
+        shellArgv: ["/bin/sh", "-c", "echo hi"],
+        workdir: "/tmp/a",
+        env: {},
+        spec: { rwRoots: [], roRoots: [], denyWriteNames: [], extraRoBinds: [] },
+      }),
+    ).toBeNull();
+
+    // Traversal in workdir
+    expect(
+      validateExecWorkerExecRequest({
+        type: "exec",
+        runId: "run-3",
+        shellArgv: ["/bin/sh", "-c", "echo hi"],
+        workdir: "/home/lion/.openclaw/../.openclaw-state",
+        env: {},
+        spec: {
+          rwRoots: ["/home/lion/.openclaw/alice_workspace"],
+          roRoots: [],
+          denyWriteNames: [],
+          extraRoBinds: [],
+        },
+      }),
+    ).toBeNull();
+
+    // Empty shellArgv
+    expect(
+      validateExecWorkerExecRequest({
+        type: "exec",
+        runId: "run-4",
+        shellArgv: [],
+        workdir: "/home/lion/.openclaw/alice_workspace",
+        env: {},
+        spec: {
+          rwRoots: ["/home/lion/.openclaw/alice_workspace"],
+          roRoots: [],
+          denyWriteNames: [],
+          extraRoBinds: [],
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("parses split NDJSON chunks with multi-byte UTF-8 and rejects oversized lines", () => {
+    const received: unknown[] = [];
+    const errors: Error[] = [];
+    const parser = createNdjsonLineParser({
+      maxLineBytes: 128,
+      onMessage: (m) => received.push(m),
+      onError: (e) => errors.push(e),
+    });
+
+    const frame = Buffer.from(
+      `${JSON.stringify({ type: "stdout", data: "中文输出测试" })}\n`,
+      "utf8",
+    );
+    // Split directly across a UTF-8 character byte sequence
+    parser.push(frame.subarray(0, 26));
+    parser.push(frame.subarray(26));
+    expect(received).toEqual([{ type: "stdout", data: "中文输出测试" }]);
+    expect(errors).toHaveLength(0);
+
+    parser.push(Buffer.from(`${"a".repeat(200)}\n`, "utf8"));
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.message).toMatch(/maximum size/);
+  });
+});
+
+describe.skipIf(!resolveBwrapBinary())("exec-worker real UDS + Linux bwrap integration", () => {
+  it("isolates filesystem & env across UDS, enforces venv ro/rw, and protects state dir", async () => {
+    const root = makeTempDir("openclaw-worker-e2e-");
+    const stateDir = path.join(root, "state");
+    const workspaceBase = path.join(root, "workspaces");
+    const aliceWs = path.join(workspaceBase, "alice_workspace");
+    const bobWs = path.join(workspaceBase, "bob_workspace");
+    const shareHub = path.join(workspaceBase, "ShareHub");
+    const loongHub = path.join(workspaceBase, "LoongHub");
+    const sharedVenv = path.join(workspaceBase, ".venv");
+    const sockPath = path.join(root, "worker.sock");
+
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(aliceWs, { recursive: true });
+    fs.mkdirSync(bobWs, { recursive: true });
+    fs.mkdirSync(shareHub, { recursive: true });
+    fs.mkdirSync(loongHub, { recursive: true });
+    fs.mkdirSync(sharedVenv, { recursive: true });
+
+    fs.writeFileSync(path.join(stateDir, "openclaw.json"), '{"token":"top-secret-state"}');
+    fs.writeFileSync(path.join(aliceWs, "AGENTS.md"), "immutable-control-file");
+    fs.writeFileSync(path.join(bobWs, "secret.txt"), "bob-only-secret");
+    fs.writeFileSync(path.join(loongHub, "kb.txt"), "loonghub-shared-kb");
+    fs.writeFileSync(path.join(sharedVenv, "marker.txt"), "venv-ok");
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      venvMode: "ro",
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+
+    // Socket permissions must be 0600
+    const stat = fs.statSync(sockPath);
+    expect(stat.mode & 0o777).toBe(0o600);
+
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+    resetExecWorkerProbeCacheForTest();
+    expect(await probeExecWorkerAvailability(sockPath, { skipCache: true })).toBe(true);
+    expect(await resolveBwrapRuntimeAvailable()).toBe(true);
+
+    const policy: SessionAccessPolicy = {
+      version: 1,
+      actor: "alice",
+      role: "user",
+      fs: {
+        rwRoots: [aliceWs, shareHub],
+        roRoots: [loongHub],
+        denyWriteNames: ["AGENTS.md"],
+      },
+      exec: { sandbox: "bwrap" },
+    };
+    const spec = resolveBwrapSandboxSpec({
+      policy,
+      stateDir,
+      workspaceBaseDir: workspaceBase,
+    })!;
+
+    const script = [
+      `echo "中文结果" > "${path.join(aliceWs, "out.txt")}" && cat "${path.join(aliceWs, "out.txt")}"`,
+      `echo shared > "${path.join(shareHub, "team.txt")}" && echo SHARE_RW_OK`,
+      `cat "${path.join(loongHub, "kb.txt")}"`,
+      `(echo hack >> "${path.join(loongHub, "kb.txt")}" 2>/dev/null && echo LOONG_WRITABLE || echo LOONG_RO_OK)`,
+      `(echo hack >> "${path.join(aliceWs, "AGENTS.md")}" 2>/dev/null && echo AGENTS_WRITABLE || echo AGENTS_RO_OK)`,
+      `(test -e "${path.join(stateDir, "openclaw.json")}" && echo STATE_VISIBLE || echo STATE_HIDDEN_OK)`,
+      `(test -e "${path.join(bobWs, "secret.txt")}" && echo BOB_VISIBLE || echo BOB_HIDDEN_OK)`,
+      `cat "${path.join(sharedVenv, "marker.txt")}"`,
+      `(echo hack > "${path.join(sharedVenv, "poison.txt")}" 2>/dev/null && echo VENV_WRITABLE || echo VENV_RO_OK)`,
+      `touch /var/tmp/worker_tmp_test && echo VARTMP_OK`,
+      `mkdir -p "$HOME/.cache/test_worker" "$HOME/.config/test_worker" && touch "$HOME/.cache/test_worker/a" "$HOME/.config/test_worker/b" && echo HOME_CACHE_CFG_OK`,
+      `echo "GW_TOK=\${OPENCLAW_GATEWAY_TOKEN:-NONE}"`,
+      `echo "AI_KEY=\${OPENAI_API_KEY:-NONE}"`,
+      `echo "ST_DIR=\${OPENCLAW_STATE_DIR:-NONE}"`,
+      `echo "EXP_VAR=\${USER_TAG:-NONE}"`,
+    ].join("; ");
+
+    const run = await runExecProcess({
+      command: script,
+      workdir: aliceWs,
+      env: sanitizeHostBaseEnv({
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        OPENCLAW_GATEWAY_TOKEN: "must-not-leak",
+        OPENAI_API_KEY: "sk-must-not-leak",
+        OPENCLAW_STATE_DIR: stateDir,
+      }),
+      explicitEnv: { USER_TAG: "explicit-ok" },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+    const outcome = await run.promise;
+
+    expect(outcome.status).toBe("completed");
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.aggregated).toContain("中文结果");
+    expect(outcome.aggregated).toContain("SHARE_RW_OK");
+    expect(outcome.aggregated).toContain("loonghub-shared-kb");
+    expect(outcome.aggregated).toContain("LOONG_RO_OK");
+    expect(outcome.aggregated).toContain("AGENTS_RO_OK");
+    expect(outcome.aggregated).toContain("STATE_HIDDEN_OK");
+    expect(outcome.aggregated).toContain("BOB_HIDDEN_OK");
+    expect(outcome.aggregated).toContain("venv-ok");
+    expect(outcome.aggregated).toContain("VENV_RO_OK");
+    expect(outcome.aggregated).toContain("VARTMP_OK");
+    expect(outcome.aggregated).toContain("HOME_CACHE_CFG_OK");
+    expect(fs.existsSync(path.join(os.homedir(), ".cache", "test_worker"))).toBe(false);
+    expect(fs.existsSync(path.join(os.homedir(), ".config", "test_worker"))).toBe(false);
+    expect(outcome.aggregated).toContain("GW_TOK=NONE");
+    expect(outcome.aggregated).toContain("AI_KEY=NONE");
+    expect(outcome.aggregated).toContain("ST_DIR=NONE");
+    expect(outcome.aggregated).toContain("EXP_VAR=explicit-ok");
+    expect(fs.readFileSync(path.join(aliceWs, "AGENTS.md"), "utf8")).toBe("immutable-control-file");
+    expect(worker.activeCount()).toBe(0);
+  });
+
+  it("cancels running commands via kill() and rejects requests when worker is down (fail-closed)", async () => {
+    const root = makeTempDir("openclaw-worker-cancel-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      maxConcurrent: 1,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+    const spec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [aliceWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    const longRun = await runExecProcess({
+      command: "echo STARTED; sleep 30",
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 30,
+    });
+
+    // While 1st command is active, concurrency limit (1) rejects 2nd command
+    await expect(
+      runExecProcess({
+        command: "echo SECOND",
+        workdir: aliceWs,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        bwrapSandbox: spec,
+        usePty: false,
+        warnings: [],
+        maxOutput: 65536,
+        pendingMaxOutput: 16384,
+        notifyOnExit: false,
+        timeoutSec: 10,
+      }),
+    ).rejects.toThrow(/concurrency limit/i);
+
+    longRun.kill();
+    const outcome = await longRun.promise;
+    expect(outcome.status).toBe("failed");
+    expect(worker.activeCount()).toBe(0);
+
+    // Stop worker and verify fail-closed: probe returns false and exec refuses to fall back locally
+    await worker.close();
+    workers.pop();
+    resetExecWorkerProbeCacheForTest();
+    expect(await resolveBwrapRuntimeAvailable()).toBe(false);
+
+    await expect(
+      runExecProcess({
+        command: "echo SHOULD_NOT_RUN",
+        workdir: aliceWs,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        bwrapSandbox: spec,
+        usePty: false,
+        warnings: [],
+        maxOutput: 65536,
+        pendingMaxOutput: 16384,
+        notifyOnExit: false,
+        timeoutSec: 10,
+      }),
+    ).rejects.toThrow(/Exec worker socket error/i);
+  });
+
+  it("rejects raw malformed frames without crashing the worker server", async () => {
+    const root = makeTempDir("openclaw-worker-bad-");
+    const sockPath = path.join(root, "worker.sock");
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+
+    const response = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath });
+      let data = "";
+      sock.once("connect", () => {
+        sock.write(encodeWorkerFrame({ type: "exec" } as never));
+      });
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      sock.once("end", () => resolve(data));
+      sock.once("error", reject);
+    });
+
+    expect(response).toContain("Access denied");
+    // Worker remains healthy after malformed request
+    expect(await probeExecWorkerAvailability(sockPath, { skipCache: true })).toBe(true);
+  });
+});

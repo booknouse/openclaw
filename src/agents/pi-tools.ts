@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { codingTools, createReadTool, readTool } from "@mariozechner/pi-coding-agent";
 import type { OpenClawConfig } from "../config/config.js";
 import { resolveStateDir } from "../config/paths.js";
@@ -355,9 +357,13 @@ export function createOpenClawCodingTools(options?: {
     options?.sessionKey,
     options?.config,
   );
+  const stateDir = resolveStateDir();
+  const workspaceBaseDir =
+    process.env.OPENCLAW_WORKSPACE_BASE_DIR?.trim() || path.join(os.homedir(), ".openclaw");
   const bwrapSandbox = resolveBwrapSandboxSpec({
     policy: sessionAccessPolicy,
-    stateDir: resolveStateDir(),
+    stateDir,
+    workspaceBaseDir,
   });
   const workspaceOnly = fsPolicy.workspaceOnly;
   const applyPatchConfig = execConfig.applyPatch;

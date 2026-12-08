@@ -11,6 +11,8 @@ import { buildBwrapExecArgs, resolveBwrapBinary, type BwrapSandboxSpec } from ".
 import type { ProcessSession } from "./bash-process-registry.js";
 import type { ExecToolDetails } from "./bash-tools.exec-types.js";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import { sanitizeExecWorkerEnv } from "./exec-worker-client.js";
+import { resolveExecWorkerSocketPath } from "./exec-worker-protocol.js";
 import { observeProcess } from "./process-observation.js";
 export { applyPathPrepend, findPathKey, normalizePathPrepend } from "../infra/path-prepend.js";
 export {
@@ -308,6 +310,7 @@ export async function runExecProcess(opts: {
   execCommand?: string;
   workdir: string;
   env: Record<string, string>;
+  explicitEnv?: Record<string, string>;
   sandbox?: BashSandboxConfig;
   bwrapSandbox?: BwrapSandboxSpec;
   containerWorkdir?: string | null;
@@ -416,6 +419,21 @@ export async function runExecProcess(opts: {
         childFallbackArgv: string[];
         env: NodeJS.ProcessEnv;
         stdinMode: "pipe-open";
+      }
+    | {
+        mode: "exec-worker";
+        socketPath: string;
+        argv: string[];
+        workerEnv: Record<string, string>;
+        spec: {
+          rwRoots: string[];
+          roRoots: string[];
+          denyWriteNames: string[];
+          extraRoBinds: string[];
+          workspaceBaseDir?: string;
+          venvMode?: "rw" | "ro";
+        };
+        stdinMode: "pipe-open" | "pipe-closed";
       } = (() => {
     if (opts.sandbox) {
       return {
@@ -437,6 +455,30 @@ export async function runExecProcess(opts: {
     const { shell, args: shellArgs } = getShellConfig();
     const childArgv = [shell, ...shellArgs, execCommand];
     if (opts.bwrapSandbox) {
+      const workerSocket = resolveExecWorkerSocketPath();
+      if (workerSocket) {
+        const workerEnv = sanitizeExecWorkerEnv({
+          inheritedEnv: shellRuntimeEnv,
+          explicitEnv: opts.explicitEnv,
+        });
+        return {
+          mode: "exec-worker" as const,
+          socketPath: workerSocket,
+          argv: childArgv,
+          workerEnv,
+          spec: {
+            rwRoots: opts.bwrapSandbox.rwRoots,
+            roRoots: opts.bwrapSandbox.roRoots,
+            denyWriteNames: opts.bwrapSandbox.denyWriteNames,
+            extraRoBinds: opts.bwrapSandbox.extraRoBinds,
+            ...(opts.bwrapSandbox.workspaceBaseDir
+              ? { workspaceBaseDir: opts.bwrapSandbox.workspaceBaseDir }
+              : {}),
+            ...(opts.bwrapSandbox.venvMode ? { venvMode: opts.bwrapSandbox.venvMode } : {}),
+          },
+          stdinMode: "pipe-closed" as const,
+        };
+      }
       const bwrapBinary = opts.bwrapSandbox.bwrapBinary || resolveBwrapBinary();
       if (!bwrapBinary) {
         throw new Error(
@@ -496,28 +538,43 @@ export async function runExecProcess(opts: {
     const spawnBase = {
       runId: sessionId,
       sessionId: opts.sessionKey?.trim() || sessionId,
-      backendId: opts.sandbox ? "exec-sandbox" : "exec-host",
+      backendId:
+        spawnSpec.mode === "exec-worker"
+          ? "exec-worker"
+          : opts.sandbox
+            ? "exec-sandbox"
+            : "exec-host",
       scopeKey: opts.scopeKey,
       cwd: opts.workdir,
-      env: spawnSpec.env,
+      env: spawnSpec.mode === "exec-worker" ? undefined : spawnSpec.env,
       timeoutMs,
       captureOutput: false,
       onStdout: onSupervisorStdout,
       onStderr: handleStderr,
     };
     managedRun =
-      spawnSpec.mode === "pty"
+      spawnSpec.mode === "exec-worker"
         ? await supervisor.spawn({
             ...spawnBase,
-            mode: "pty",
-            ptyCommand: spawnSpec.ptyCommand,
-          })
-        : await supervisor.spawn({
-            ...spawnBase,
-            mode: "child",
+            mode: "exec-worker",
+            socketPath: spawnSpec.socketPath,
             argv: spawnSpec.argv,
+            workerEnv: spawnSpec.workerEnv,
+            spec: spawnSpec.spec,
             stdinMode: spawnSpec.stdinMode,
-          });
+          })
+        : spawnSpec.mode === "pty"
+          ? await supervisor.spawn({
+              ...spawnBase,
+              mode: "pty",
+              ptyCommand: spawnSpec.ptyCommand,
+            })
+          : await supervisor.spawn({
+              ...spawnBase,
+              mode: "child",
+              argv: spawnSpec.argv,
+              stdinMode: spawnSpec.stdinMode,
+            });
   } catch (err) {
     if (spawnSpec.mode === "pty") {
       const warning = `Warning: PTY spawn failed (${String(err)}); retrying without PTY for \`${opts.command}\`.`;
