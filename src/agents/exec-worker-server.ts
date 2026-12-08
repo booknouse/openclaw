@@ -5,7 +5,12 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isDangerousHostEnvVarName } from "../infra/host-env-security.js";
 import { killProcessTree } from "../process/kill-tree.js";
-import { buildBwrapExecArgs, resolveBwrapBinary, type BwrapSandboxSpec } from "./bwrap-sandbox.js";
+import {
+  applyBwrapSandboxCacheEnv,
+  buildBwrapExecArgs,
+  resolveBwrapBinary,
+  type BwrapSandboxSpec,
+} from "./bwrap-sandbox.js";
 import {
   ALLOWED_INHERITED_WORKER_ENV_KEYS,
   ALLOWED_WORKER_LOCAL_IDENTITY_ENV_KEYS,
@@ -25,11 +30,14 @@ import {
 
 const WORKER_TIMEOUT_GRACE_MS = 5_000;
 const WORKER_CANCEL_GRACE_MS = 500;
+const DEFAULT_MAX_SOCKET_BACKLOG_BYTES = 16 * 1024 * 1024;
+const BACKLOG_ABORT_DESTROY_MS = 2_000;
 
 export type ExecWorkerServerOptions = {
   socketPath?: string;
   socketMode?: number;
   maxConcurrent?: number;
+  maxSocketBacklogBytes?: number;
   venvMode?: ExecWorkerVenvMode;
   bwrapBinary?: string;
   logger?: {
@@ -114,30 +122,36 @@ function buildWorkerChildEnv(
   return merged;
 }
 
-function writeFrameSafe(socket: net.Socket, payload: string): void {
+function writeFrameSafe(socket: net.Socket, payload: string): boolean {
   if (socket.destroyed || !socket.writable) {
-    return;
+    return false;
   }
   try {
-    socket.write(payload);
+    return socket.write(payload);
   } catch {
     // Ignore write failures on disconnected sockets.
+    return false;
   }
 }
 
-function emitDecodedOutput(socket: net.Socket, stream: "stdout" | "stderr", text: string): void {
+function emitDecodedOutput(socket: net.Socket, stream: "stdout" | "stderr", text: string): boolean {
   if (!text) {
-    return;
+    return true;
   }
+  let ok = true;
   for (let offset = 0; offset < text.length; offset += EXEC_WORKER_STDOUT_CHUNK_BYTES) {
-    writeFrameSafe(
+    const wrote = writeFrameSafe(
       socket,
       encodeWorkerFrame({
         type: stream,
         data: text.slice(offset, offset + EXEC_WORKER_STDOUT_CHUNK_BYTES),
       }),
     );
+    if (!wrote) {
+      ok = false;
+    }
   }
+  return ok;
 }
 
 export async function startExecWorkerServer(
@@ -147,6 +161,10 @@ export async function startExecWorkerServer(
   const socketPath = path.resolve(opts.socketPath?.trim() || DEFAULT_EXEC_WORKER_SOCKET_PATH);
   const socketMode = opts.socketMode ?? 0o600;
   const maxConcurrent = Math.max(1, opts.maxConcurrent ?? EXEC_WORKER_DEFAULT_MAX_CONCURRENT);
+  const maxSocketBacklogBytes = Math.max(
+    EXEC_WORKER_STDOUT_CHUNK_BYTES * 2,
+    opts.maxSocketBacklogBytes ?? DEFAULT_MAX_SOCKET_BACKLOG_BYTES,
+  );
   const defaultVenvMode = opts.venvMode ?? resolveExecWorkerVenvMode();
   const bwrapBinary = opts.bwrapBinary?.trim() || resolveBwrapBinary();
   if (!bwrapBinary) {
@@ -164,6 +182,9 @@ export async function startExecWorkerServer(
     let active: ActiveChild | null = null;
     let finished = false;
     let timeoutTimer: NodeJS.Timeout | null = null;
+    let backlogDestroyTimer: NodeJS.Timeout | null = null;
+    let outputPaused = false;
+    let drainListener: (() => void) | null = null;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
 
@@ -172,20 +193,52 @@ export async function startExecWorkerServer(
         clearTimeout(timeoutTimer);
         timeoutTimer = null;
       }
+      if (backlogDestroyTimer) {
+        clearTimeout(backlogDestroyTimer);
+        backlogDestroyTimer = null;
+      }
+    };
+
+    const clearDrainListener = () => {
+      if (drainListener) {
+        socket.off("drain", drainListener);
+        drainListener = null;
+      }
+      outputPaused = false;
+    };
+
+    const destroyChildStreams = (entry: ActiveChild | null) => {
+      if (!entry) {
+        return;
+      }
+      try {
+        entry.child.stdout.destroy();
+      } catch {
+        // ignore stream destroy race
+      }
+      try {
+        entry.child.stderr.destroy();
+      } catch {
+        // ignore stream destroy race
+      }
     };
 
     const sendExitAndClose = (
       code: number | null,
       signal: NodeJS.Signals | null,
       error?: string,
+      sendOpts?: { flushOutput?: boolean },
     ) => {
       if (finished) {
         return;
       }
       finished = true;
       cleanupTimer();
-      emitDecodedOutput(socket, "stdout", stdoutDecoder.end());
-      emitDecodedOutput(socket, "stderr", stderrDecoder.end());
+      clearDrainListener();
+      if (sendOpts?.flushOutput !== false) {
+        emitDecodedOutput(socket, "stdout", stdoutDecoder.end());
+        emitDecodedOutput(socket, "stderr", stderrDecoder.end());
+      }
       writeFrameSafe(
         socket,
         encodeWorkerFrame({
@@ -260,6 +313,10 @@ export async function startExecWorkerServer(
 
         if (msg.type === "cancel") {
           const sig = typeof msg.signal === "string" ? msg.signal : "SIGKILL";
+          if (outputPaused && active) {
+            clearDrainListener();
+            destroyChildStreams(active);
+          }
           killActive(sig);
           return;
         }
@@ -317,7 +374,10 @@ export async function startExecWorkerServer(
           return;
         }
 
-        const childEnv = buildWorkerChildEnv(process.env, req.env);
+        const childEnv = applyBwrapSandboxCacheEnv(
+          buildWorkerChildEnv(process.env, req.env),
+          bwrapSpec,
+        );
         let child: ChildProcessWithoutNullStreams;
         try {
           child = spawn(bwrapBinary, bwrapArgs, {
@@ -394,11 +454,63 @@ export async function startExecWorkerServer(
           timeoutTimer.unref?.();
         }
 
+        const pauseChildOutput = () => {
+          if (outputPaused || finished) {
+            return;
+          }
+          clearDrainListener();
+          outputPaused = true;
+          child.stdout.pause();
+          child.stderr.pause();
+          drainListener = () => {
+            drainListener = null;
+            outputPaused = false;
+            if (!finished && active?.child === child) {
+              child.stdout.resume();
+              child.stderr.resume();
+            }
+          };
+          socket.once("drain", drainListener);
+        };
+
+        const handleOutputChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
+          if (finished) {
+            return;
+          }
+          const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
+          const ok = emitDecodedOutput(socket, stream, decoder.write(chunk));
+          if (socket.writableLength > maxSocketBacklogBytes) {
+            logger.warn(
+              `runId=${req.runId} exceeded exec-worker socket backlog (${socket.writableLength} > ${maxSocketBacklogBytes} bytes); terminating child.`,
+            );
+            activeChildren.delete(activeEntry);
+            active = null;
+            destroyChildStreams(activeEntry);
+            activeEntry.kill("SIGKILL");
+            sendExitAndClose(
+              null,
+              "SIGKILL",
+              `Exec worker output backlog limit exceeded (${maxSocketBacklogBytes} bytes).`,
+              { flushOutput: false },
+            );
+            backlogDestroyTimer = setTimeout(() => {
+              if (!socket.destroyed) {
+                socket.destroy();
+              }
+            }, BACKLOG_ABORT_DESTROY_MS);
+            backlogDestroyTimer.unref?.();
+            return;
+          }
+          if (!ok) {
+            pauseChildOutput();
+          }
+        };
+
         child.stdout.on("data", (chunk: Buffer) => {
-          emitDecodedOutput(socket, "stdout", stdoutDecoder.write(chunk));
+          handleOutputChunk("stdout", chunk);
         });
         child.stderr.on("data", (chunk: Buffer) => {
-          emitDecodedOutput(socket, "stderr", stderrDecoder.write(chunk));
+          handleOutputChunk("stderr", chunk);
         });
 
         child.once("error", (err) => {
@@ -425,17 +537,27 @@ export async function startExecWorkerServer(
 
     socket.once("close", () => {
       cleanupTimer();
+      clearDrainListener();
       if (!finished && active) {
-        // Gateway disconnected unexpectedly — kill orphaned bwrap process tree immediately.
-        killActive("SIGKILL");
+        // Gateway disconnected unexpectedly — release paused streams and kill orphaned bwrap tree.
+        const dying = active;
+        activeChildren.delete(dying);
+        active = null;
+        destroyChildStreams(dying);
+        dying.kill("SIGKILL");
       }
       finished = true;
     });
 
     socket.once("error", () => {
       cleanupTimer();
+      clearDrainListener();
       if (!finished && active) {
-        killActive("SIGKILL");
+        const dying = active;
+        activeChildren.delete(dying);
+        active = null;
+        destroyChildStreams(dying);
+        dying.kill("SIGKILL");
       }
       finished = true;
     });

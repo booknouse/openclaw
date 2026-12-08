@@ -7,7 +7,12 @@ import { isDangerousHostEnvVarName } from "../infra/host-env-security.js";
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
 import { enqueueSystemEvent } from "../infra/system-events.js";
 import { scopedHeartbeatWakeOptions } from "../routing/session-key.js";
-import { buildBwrapExecArgs, resolveBwrapBinary, type BwrapSandboxSpec } from "./access-policy.js";
+import {
+  applyBwrapSandboxCacheEnv,
+  buildBwrapExecArgs,
+  resolveBwrapBinary,
+  type BwrapSandboxSpec,
+} from "./access-policy.js";
 import type { ProcessSession } from "./bash-process-registry.js";
 import type { ExecToolDetails } from "./bash-tools.exec-types.js";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
@@ -495,7 +500,7 @@ export async function runExecProcess(opts: {
             shellArgv: childArgv,
           }),
         ],
-        env: shellRuntimeEnv,
+        env: applyBwrapSandboxCacheEnv({ ...shellRuntimeEnv }, opts.bwrapSandbox),
         stdinMode: "pipe-closed" as const,
       };
     }

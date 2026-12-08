@@ -272,3 +272,55 @@ export function buildBwrapExecArgs(params: {
   args.push("--chdir", chdirTarget, "--", ...params.shellArgv);
   return args;
 }
+
+const SHARED_HUB_DIR_NAMES = new Set(["sharehub", "loonghub"]);
+
+/**
+ * Pick a tenant-private persistent cache directory inside the first non-shared writable root.
+ * Keeps caches (matplotlib fontlist, fontconfig, etc.) warm across exec calls without sharing
+ * host $HOME/.cache or ShareHub across tenants.
+ */
+export function resolveBwrapTenantCacheDir(
+  spec: Pick<BwrapSandboxSpec, "rwRoots">,
+): string | undefined {
+  for (const rawRoot of spec.rwRoots) {
+    const trimmed = rawRoot?.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const resolved = path.resolve(trimmed);
+    const baseName = path.basename(resolved).toLowerCase();
+    if (SHARED_HUB_DIR_NAMES.has(baseName)) {
+      continue;
+    }
+    return path.join(resolved, ".cache");
+  }
+  return undefined;
+}
+
+export function applyBwrapSandboxCacheEnv(
+  env: Record<string, string>,
+  spec: Pick<BwrapSandboxSpec, "rwRoots">,
+): Record<string, string> {
+  const cacheDir = resolveBwrapTenantCacheDir(spec);
+  if (!cacheDir) {
+    return env;
+  }
+  const mplDir = path.join(cacheDir, "matplotlib");
+  if (!env.XDG_CACHE_HOME?.trim()) {
+    env.XDG_CACHE_HOME = cacheDir;
+  }
+  if (!env.MPLCONFIGDIR?.trim()) {
+    env.MPLCONFIGDIR = mplDir;
+  }
+  // Best-effort pre-create when the tenant root exists so matplotlib never warns on missing dir.
+  const tenantRoot = path.dirname(cacheDir);
+  if (fs.existsSync(tenantRoot)) {
+    try {
+      fs.mkdirSync(mplDir, { recursive: true });
+    } catch {
+      // Fall back to runtime creation inside the sandbox.
+    }
+  }
+  return env;
+}

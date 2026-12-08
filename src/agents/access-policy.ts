@@ -6,20 +6,24 @@ import { loadSessionStore, resolveStorePath } from "../config/sessions.js";
 import type { SessionAccessPolicy } from "../config/sessions/types.js";
 import { resolveSessionAgentId } from "./agent-scope.js";
 import {
+  applyBwrapSandboxCacheEnv,
   assertBwrapWorkdirAllowed,
   buildBwrapExecArgs,
   resetBwrapBinaryCacheForTest,
   resolveBwrapBinary,
+  resolveBwrapTenantCacheDir,
   type BwrapSandboxSpec,
 } from "./bwrap-sandbox.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { resolveInternalSessionKey, resolveMainSessionAlias } from "./tools/sessions-helpers.js";
 
 export {
+  applyBwrapSandboxCacheEnv,
   assertBwrapWorkdirAllowed,
   buildBwrapExecArgs,
   resetBwrapBinaryCacheForTest,
   resolveBwrapBinary,
+  resolveBwrapTenantCacheDir,
   type BwrapSandboxSpec,
 };
 

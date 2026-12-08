@@ -13,6 +13,7 @@ import {
   sanitizeExecWorkerEnv,
 } from "./exec-worker-client.js";
 import {
+  EXEC_WORKER_MAX_RESPONSE_LINE_BYTES,
   createNdjsonLineParser,
   encodeWorkerFrame,
   validateExecWorkerExecRequest,
@@ -412,5 +413,306 @@ describe.skipIf(!resolveBwrapBinary())("exec-worker real UDS + Linux bwrap integ
     expect(response).toContain("Access denied");
     // Worker remains healthy after malformed request
     expect(await probeExecWorkerAvailability(sockPath, { skipCache: true })).toBe(true);
+  });
+
+  it("applies backpressure for a slow stdout consumer without losing output", async () => {
+    const root = makeTempDir("openclaw-worker-bp-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+
+    const totalLines = 4_000;
+    const lineBody = "B".repeat(1024);
+    const result = await new Promise<{
+      stdoutBytes: number;
+      hasBegin: boolean;
+      hasEnd: boolean;
+      exitCode: number | null;
+      error?: string;
+    }>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath });
+      let stdoutBytes = 0;
+      let hasBegin = false;
+      let hasEnd = false;
+      let pausedOnce = false;
+      const parser = createNdjsonLineParser({
+        maxLineBytes: EXEC_WORKER_MAX_RESPONSE_LINE_BYTES,
+        onMessage: (raw) => {
+          const msg = raw as { type?: string; data?: string; code?: number | null; error?: string };
+          if (msg.type === "stdout" && typeof msg.data === "string") {
+            stdoutBytes += Buffer.byteLength(msg.data, "utf8");
+            if (msg.data.includes("BP_BEGIN")) {
+              hasBegin = true;
+            }
+            if (msg.data.includes("BP_END")) {
+              hasEnd = true;
+            }
+            if (!pausedOnce && stdoutBytes > 128 * 1024) {
+              pausedOnce = true;
+              sock.pause();
+              setTimeout(() => {
+                if (!sock.destroyed) {
+                  sock.resume();
+                }
+              }, 200);
+            }
+          } else if (msg.type === "exit") {
+            resolve({
+              stdoutBytes,
+              hasBegin,
+              hasEnd,
+              exitCode: msg.code ?? null,
+              error: msg.error,
+            });
+          }
+        },
+        onError: reject,
+      });
+
+      sock.once("connect", () => {
+        sock.write(
+          encodeWorkerFrame({
+            type: "exec",
+            version: 1,
+            runId: "bp-slow-consumer",
+            shellArgv: [
+              "/bin/sh",
+              "-c",
+              `echo BP_BEGIN; head -c ${totalLines * (lineBody.length + 1)} /dev/zero | tr '\\0' 'B'; echo; echo BP_END`,
+            ],
+            workdir: aliceWs,
+            env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+            spec: {
+              rwRoots: [aliceWs],
+              roRoots: [],
+              denyWriteNames: [],
+              extraRoBinds: [],
+              workspaceBaseDir: root,
+            },
+          }),
+        );
+      });
+      sock.on("data", (chunk: Buffer) => parser.push(chunk));
+      sock.once("error", reject);
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(result.hasBegin).toBe(true);
+    expect(result.hasEnd).toBe(true);
+    expect(result.stdoutBytes).toBeGreaterThanOrEqual(totalLines * (lineBody.length + 1));
+    expect(worker.activeCount()).toBe(0);
+  });
+
+  it("cleans up child cleanly when cancelled or disconnected while stdout is backpressured", async () => {
+    const root = makeTempDir("openclaw-worker-bp-cancel-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+
+    // Case 1: cancel frame while client socket is paused mid-flood
+    const cancelOutcome = await new Promise<{ exitSignal: string | null }>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath });
+      let triggered = false;
+      const parser = createNdjsonLineParser({
+        maxLineBytes: EXEC_WORKER_MAX_RESPONSE_LINE_BYTES,
+        onMessage: (raw) => {
+          const msg = raw as { type?: string; signal?: string | null };
+          if (msg.type === "stdout" && !triggered) {
+            triggered = true;
+            sock.pause();
+            setTimeout(() => {
+              sock.write(encodeWorkerFrame({ type: "cancel", signal: "SIGKILL" }));
+              sock.resume();
+            }, 150);
+          } else if (msg.type === "exit") {
+            resolve({ exitSignal: msg.signal ?? null });
+          }
+        },
+        onError: reject,
+      });
+
+      sock.once("connect", () => {
+        sock.write(
+          encodeWorkerFrame({
+            type: "exec",
+            version: 1,
+            runId: "bp-cancel-paused",
+            shellArgv: [
+              "/bin/sh",
+              "-c",
+              "yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ],
+            workdir: aliceWs,
+            env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+            spec: {
+              rwRoots: [aliceWs],
+              roRoots: [],
+              denyWriteNames: [],
+              extraRoBinds: [],
+              workspaceBaseDir: root,
+            },
+          }),
+        );
+      });
+      sock.on("data", (chunk: Buffer) => parser.push(chunk));
+      sock.once("error", reject);
+    });
+    expect(cancelOutcome.exitSignal).toBeTruthy();
+    expect(worker.activeCount()).toBe(0);
+
+    // Case 2: abrupt socket destroy while paused mid-flood
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath });
+      let destroyed = false;
+      sock.once("connect", () => {
+        sock.write(
+          encodeWorkerFrame({
+            type: "exec",
+            version: 1,
+            runId: "bp-destroy-paused",
+            shellArgv: [
+              "/bin/sh",
+              "-c",
+              "yes BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            ],
+            workdir: aliceWs,
+            env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+            spec: {
+              rwRoots: [aliceWs],
+              roRoots: [],
+              denyWriteNames: [],
+              extraRoBinds: [],
+              workspaceBaseDir: root,
+            },
+          }),
+        );
+      });
+      sock.on("data", () => {
+        if (!destroyed) {
+          destroyed = true;
+          sock.pause();
+          setTimeout(() => {
+            sock.destroy();
+            resolve();
+          }, 120);
+        }
+      });
+      sock.once("error", reject);
+    });
+
+    // Wait briefly for worker close handler to clean up active child
+    const deadline = Date.now() + 2_000;
+    while (worker.activeCount() > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(worker.activeCount()).toBe(0);
+    expect(await probeExecWorkerAvailability(sockPath, { skipCache: true })).toBe(true);
+  });
+
+  it("persists per-tenant XDG_CACHE_HOME and MPLCONFIGDIR inside tenant workspace", async () => {
+    const root = makeTempDir("openclaw-worker-cache-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const bobWs = path.join(root, "bob_workspace");
+    const shareHub = path.join(root, "ShareHub");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+    fs.mkdirSync(bobWs, { recursive: true });
+    fs.mkdirSync(shareHub, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+
+    const aliceSpec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [shareHub, aliceWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    // Turn 1: write a sentinel file inside $MPLCONFIGDIR
+    const turn1 = await runExecProcess({
+      command:
+        'echo "XDG=$XDG_CACHE_HOME" && echo "MPL=$MPLCONFIGDIR" && echo "WARM_CACHE_OK" > "$MPLCONFIGDIR/fontlist-sentinel.json"',
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: aliceSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 20,
+    });
+    const out1 = await turn1.promise;
+    expect(out1.status).toBe("completed");
+    expect(out1.aggregated).toContain(`XDG=${path.join(aliceWs, ".cache")}`);
+    expect(out1.aggregated).toContain(`MPL=${path.join(aliceWs, ".cache", "matplotlib")}`);
+    expect(fs.existsSync(path.join(shareHub, ".cache"))).toBe(false);
+
+    // Turn 2: subsequent exec for alice hits the persisted cache file
+    const turn2 = await runExecProcess({
+      command: 'cat "$MPLCONFIGDIR/fontlist-sentinel.json"',
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: aliceSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 20,
+    });
+    const out2 = await turn2.promise;
+    expect(out2.status).toBe("completed");
+    expect(out2.aggregated).toContain("WARM_CACHE_OK");
+
+    // Bob has his own isolated cache and cannot read Alice's cache
+    const bobSpec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "bob",
+        role: "user",
+        fs: { rwRoots: [bobWs, shareHub], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+    const bobTurn = await runExecProcess({
+      command: `echo "BOB_MPL=$MPLCONFIGDIR" && test ! -e "${path.join(aliceWs, ".cache", "matplotlib", "fontlist-sentinel.json")}" && echo "ISOLATED_OK"`,
+      workdir: bobWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: bobSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 20,
+    });
+    const bobOut = await bobTurn.promise;
+    expect(bobOut.status).toBe("completed");
+    expect(bobOut.aggregated).toContain(`BOB_MPL=${path.join(bobWs, ".cache", "matplotlib")}`);
+    expect(bobOut.aggregated).toContain("ISOLATED_OK");
   });
 });

@@ -2,6 +2,13 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.38
+
+### Reliability & Performance
+
+- Agents/exec-worker: add `pause`/`drain`/`resume` backpressure and a 16 MiB socket backlog abort limit on `child.stdout`/`child.stderr` in `exec-worker-server.ts`, and cleanly tear down paused child streams on `cancel` or unexpected socket close/error so stdout floods cannot OOM the worker container or deadlock cancellation.
+- Agents/sandbox: direct default `XDG_CACHE_HOME` and `MPLCONFIGDIR` to `<primaryRwRoot>/.cache` (skipping shared `ShareHub`/`LoongHub` roots) in both `exec-worker` and direct `bwrap` modes so tools like `matplotlib` and `fontconfig` reuse warm per-tenant caches across exec calls without cross-tenant sharing.
+
 ## 2026.3.13-cortex.37
 
 ### Features & Security
