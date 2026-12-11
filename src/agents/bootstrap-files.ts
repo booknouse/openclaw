@@ -1,6 +1,7 @@
 import type { OpenClawConfig } from "../config/config.js";
 import { getOrLoadBootstrapFiles } from "./bootstrap-cache.js";
 import { applyBootstrapHookOverrides } from "./bootstrap-hooks.js";
+import { resolveCronStyleNow } from "./current-time.js";
 import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
 import {
   buildBootstrapContextFiles,
@@ -75,13 +76,23 @@ export async function resolveBootstrapFilesForRun(params: {
   const sessionKey = params.sessionKey ?? params.sessionId;
   const includeMemory =
     params.contextMode !== "lightweight" && !usesMinimalBootstrapFiles(sessionKey);
+  const userTimezone = params.config
+    ? resolveCronStyleNow(params.config, Date.now()).userTimezone
+    : undefined;
+  const dailyMemoryMaxChars = resolveBootstrapMaxChars(params.config);
   const rawFiles = params.sessionKey
     ? await getOrLoadBootstrapFiles({
         workspaceDir: params.workspaceDir,
         sessionKey: params.sessionKey,
         includeMemory,
+        userTimezone,
+        dailyMemoryMaxChars,
       })
-    : await loadWorkspaceBootstrapFiles(params.workspaceDir, { includeMemory });
+    : await loadWorkspaceBootstrapFiles(params.workspaceDir, {
+        includeMemory,
+        userTimezone,
+        dailyMemoryMaxChars,
+      });
   const bootstrapFiles = applyContextModeFilter({
     files: filterBootstrapFilesForSession(rawFiles, sessionKey),
     contextMode: params.contextMode,

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import {
   DEFAULT_MEMORY_FLUSH_PROMPT,
+  DEFAULT_MEMORY_FLUSH_TIMEOUT_MS,
   resolveMemoryFlushPromptForRun,
   resolveMemoryFlushRelativePathForRun,
+  resolveMemoryFlushSettings,
 } from "./memory-flush.js";
 
 describe("resolveMemoryFlushPromptForRun", () => {
@@ -60,5 +62,36 @@ describe("DEFAULT_MEMORY_FLUSH_PROMPT", () => {
     // Agents must not create YYYY-MM-DD-HHMM.md variants alongside the canonical file
     expect(DEFAULT_MEMORY_FLUSH_PROMPT).toContain("timestamped variant");
     expect(DEFAULT_MEMORY_FLUSH_PROMPT).toContain("YYYY-MM-DD.md");
+  });
+
+  it("includes language consistency and concise budget guidance", () => {
+    expect(DEFAULT_MEMORY_FLUSH_PROMPT).toMatch(/primary language/i);
+    expect(DEFAULT_MEMORY_FLUSH_PROMPT).toContain("2,000-3,500");
+  });
+});
+
+describe("resolveMemoryFlushSettings", () => {
+  it("resolves model, thinking, and timeoutMs overrides with safe defaults", () => {
+    const defaultsOnly = resolveMemoryFlushSettings({} as OpenClawConfig);
+    expect(defaultsOnly?.model).toBeUndefined();
+    expect(defaultsOnly?.thinking).toBeUndefined();
+    expect(defaultsOnly?.timeoutMs).toBe(DEFAULT_MEMORY_FLUSH_TIMEOUT_MS);
+
+    const configured = resolveMemoryFlushSettings({
+      agents: {
+        defaults: {
+          compaction: {
+            memoryFlush: {
+              model: "ddww/loongx-llm",
+              thinking: "low",
+              timeoutMs: 90_000,
+            },
+          },
+        },
+      },
+    } as OpenClawConfig);
+    expect(configured?.model).toBe("ddww/loongx-llm");
+    expect(configured?.thinking).toBe("low");
+    expect(configured?.timeoutMs).toBe(90_000);
   });
 });

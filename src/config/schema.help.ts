@@ -1086,12 +1086,20 @@ export const FIELD_HELP: Record<string, string> = {
     "Maximum concurrent summary requests for the secondary model per gateway process (default: 10, range: 1-128). Requests prefer the primary again when it has capacity.",
   "agents.defaults.compaction.model":
     "Optional provider/model override used only for compaction summarization. Set this when you want compaction to run on a different model than the session default, and leave it unset to keep using the primary agent model for synchronous compaction. Used when compaction.models is unset. Background compaction requires this or compaction.models.primary.",
+  "agents.defaults.compaction.thinking":
+    'Optional thinking level for concise compaction summarization ("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"). Use "low" with reasoning-capable models for higher-fidelity compaction summaries without excessive latency.',
   "agents.defaults.compaction.memoryFlush":
     "Pre-compaction memory flush settings that run an agentic memory write before heavy compaction. Keep enabled for long sessions so salient context is persisted before aggressive trimming.",
   "agents.defaults.compaction.memoryFlush.background":
     "Run memory maintenance on an isolated transcript after replies, independently of background compaction. When unset, follows compaction.background.enabled.",
   "agents.defaults.compaction.memoryFlush.enabled":
     "Enables pre-compaction memory flush before the runtime performs stronger history reduction near token limits. Keep enabled unless you intentionally disable memory side effects in constrained environments.",
+  "agents.defaults.compaction.memoryFlush.model":
+    'Optional provider/model override for pre-compaction memory flush (e.g. "ddww/loongx-llm"). Falls back to the session model when unset.',
+  "agents.defaults.compaction.memoryFlush.thinking":
+    'Optional thinking level override for pre-compaction memory flush (e.g. "low"). Prevents high/max main-session deep thinking from slowing down or bloating memory flushes.',
+  "agents.defaults.compaction.memoryFlush.timeoutMs":
+    "Timeout budget in milliseconds for a pre-compaction memory flush turn (default: 120000, range: 1000-300000).",
   "agents.defaults.compaction.memoryFlush.softThresholdTokens":
     "Threshold distance to compaction (in tokens) that triggers pre-compaction memory flush execution. Use earlier thresholds for safer persistence, or tighter thresholds for lower flush frequency.",
   "agents.defaults.compaction.memoryFlush.forceFlushTranscriptBytes":

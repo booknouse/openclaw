@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  abortIdleMemoryFlush,
   cancelIdleMemoryFlush,
   resetIdleMemoryFlushCooldownForTests,
   scheduleIdleMemoryFlush,
@@ -10,7 +11,8 @@ beforeEach(() => {
   resetIdleMemoryFlushCooldownForTests();
 });
 afterEach(async () => {
-  for (const key of ["a", "b", "c"]) {
+  for (const key of ["a", "b", "c", "iso"]) {
+    abortIdleMemoryFlush(key);
     await cancelIdleMemoryFlush(key);
   }
   resetIdleMemoryFlushCooldownForTests();
@@ -68,7 +70,13 @@ describe("idle memory maintenance", () => {
       );
     });
     for (const key of ["a", "b", "c"]) {
-      scheduleIdleMemoryFlush({ key, ready: () => true, run, onError: vi.fn() });
+      scheduleIdleMemoryFlush({
+        key,
+        timeoutMs: 30_000,
+        ready: () => true,
+        run,
+        onError: vi.fn(),
+      });
     }
     await vi.advanceTimersByTimeAsync(2000);
     expect(run).toHaveBeenCalledTimes(2);
@@ -78,13 +86,69 @@ describe("idle memory maintenance", () => {
     expect(run).toHaveBeenCalledTimes(3);
   });
 
+  it("allows an already-running isolated snapshot flush to finish when a new user turn arrives", async () => {
+    let signal!: AbortSignal;
+    let resolveTask!: () => void;
+    scheduleIdleMemoryFlush({
+      key: "iso",
+      isolated: true,
+      timeoutMs: 120_000,
+      ready: () => true,
+      onError: vi.fn(),
+      run: (s) => {
+        signal = s;
+        return new Promise<void>((resolve) => {
+          resolveTask = resolve;
+          s.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    });
+    // Still pending before poll fires -> new user turn cancels it cleanly.
+    await expect(cancelIdleMemoryFlush("iso")).resolves.toBe(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(signal).toBeUndefined();
+
+    // Once running on an isolated snapshot, a new user turn does NOT abort it.
+    scheduleIdleMemoryFlush({
+      key: "iso",
+      isolated: true,
+      timeoutMs: 120_000,
+      ready: () => true,
+      onError: vi.fn(),
+      run: (s) => {
+        signal = s;
+        return new Promise<void>((resolve) => {
+          resolveTask = resolve;
+          s.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(signal.aborted).toBe(false);
+    await expect(cancelIdleMemoryFlush("iso")).resolves.toBe(false);
+    expect(signal.aborted).toBe(false);
+    // Still survives past 30s because default/configured timeout is 120s.
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(signal.aborted).toBe(false);
+    // Explicit abort still stops it immediately.
+    expect(abortIdleMemoryFlush("iso")).toBe(true);
+    expect(signal.aborted).toBe(true);
+    resolveTask();
+  });
+
   it("cools down a session after timeout/failure without penalizing user cancellation", async () => {
     const runTimeout = vi.fn((signal: AbortSignal) => {
       return new Promise((resolve) =>
         signal.addEventListener("abort", () => resolve(undefined), { once: true }),
       );
     });
-    scheduleIdleMemoryFlush({ key: "a", ready: () => true, run: runTimeout, onError: vi.fn() });
+    scheduleIdleMemoryFlush({
+      key: "a",
+      timeoutMs: 30_000,
+      ready: () => true,
+      run: runTimeout,
+      onError: vi.fn(),
+    });
     await vi.advanceTimersByTimeAsync(2000);
     expect(runTimeout).toHaveBeenCalledTimes(1);
     // Hit 30s deadline -> triggers 10-minute cooldown for session "a".

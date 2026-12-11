@@ -32,6 +32,7 @@ export async function summarizeBackgroundContext(
       maxOutputTokens: cfg.background?.maxOutputTokens ?? 4096,
       customInstructions: cfg.customInstructions,
       sessionId: params.sessionId,
+      thinking: cfg.thinking,
     });
   });
 }

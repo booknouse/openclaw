@@ -31,6 +31,8 @@ export const DEFAULT_HEARTBEAT_FILENAME = "HEARTBEAT.md";
 export const DEFAULT_BOOTSTRAP_FILENAME = "BOOTSTRAP.md";
 export const DEFAULT_MEMORY_FILENAME = "MEMORY.md";
 export const DEFAULT_MEMORY_ALT_FILENAME = "memory.md";
+export const DEFAULT_DAILY_MEMORY_FILENAME = "DAILY_MEMORY.md";
+const DEFAULT_DAILY_MEMORY_BOOTSTRAP_MAX_CHARS = 4_000;
 const WORKSPACE_STATE_DIRNAME = ".openclaw";
 const WORKSPACE_STATE_FILENAME = "workspace-state.json";
 const WORKSPACE_STATE_VERSION = 1;
@@ -138,7 +140,8 @@ export type WorkspaceBootstrapFileName =
   | typeof DEFAULT_HEARTBEAT_FILENAME
   | typeof DEFAULT_BOOTSTRAP_FILENAME
   | typeof DEFAULT_MEMORY_FILENAME
-  | typeof DEFAULT_MEMORY_ALT_FILENAME;
+  | typeof DEFAULT_MEMORY_ALT_FILENAME
+  | typeof DEFAULT_DAILY_MEMORY_FILENAME;
 
 export type WorkspaceBootstrapFile = {
   name: WorkspaceBootstrapFileName;
@@ -499,9 +502,101 @@ export async function loadWorkspaceMemoryBootstrapFile(
   return entry ? readBootstrapEntry(resolvedDir, entry) : null;
 }
 
+function formatDateStampForBootstrap(nowMs: number, timeZone?: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      ...(timeZone ? { timeZone } : {}),
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(nowMs));
+    const year = parts.find((part) => part.type === "year")?.value;
+    const month = parts.find((part) => part.type === "month")?.value;
+    const day = parts.find((part) => part.type === "day")?.value;
+    if (year && month && day) {
+      return `${year}-${month}-${day}`;
+    }
+  } catch {
+    // Fall back to UTC ISO date stamp if timezone is invalid.
+  }
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function buildTailBoundedDailyMemoryContent(
+  rawContent: string,
+  relativePath: string,
+  maxChars: number,
+): string | null {
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const header = `<!-- Recent daily memory excerpt (read-only background from ${relativePath}; current-session facts take precedence; use read on this file for full history). -->\n`;
+  const effectiveMax = Math.max(256, Math.floor(maxChars));
+  if (header.length + trimmed.length <= effectiveMax) {
+    return `${header}${trimmed}`;
+  }
+  const omittedMarker = `[...earlier entries omitted; read ${relativePath} for full history...]\n`;
+  const tailBudget = Math.max(128, effectiveMax - header.length - omittedMarker.length);
+  let tail = trimmed.slice(-tailBudget);
+  const firstNewline = tail.indexOf("\n");
+  if (firstNewline > 0 && firstNewline < Math.min(200, Math.floor(tail.length / 2))) {
+    tail = tail.slice(firstNewline + 1);
+  }
+  return `${header}${omittedMarker}${tail}`;
+}
+
+export async function loadWorkspaceRecentDailyMemoryBootstrapFile(
+  dir: string,
+  options: { userTimezone?: string; nowMs?: number; maxChars?: number } = {},
+): Promise<WorkspaceBootstrapFile | null> {
+  const resolvedDir = resolveUserPath(dir);
+  const nowMs =
+    typeof options.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const maxChars = Math.min(
+    typeof options.maxChars === "number" &&
+      Number.isFinite(options.maxChars) &&
+      options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : DEFAULT_DAILY_MEMORY_BOOTSTRAP_MAX_CHARS,
+    DEFAULT_DAILY_MEMORY_BOOTSTRAP_MAX_CHARS,
+  );
+  const today = formatDateStampForBootstrap(nowMs, options.userTimezone);
+  const yesterday = formatDateStampForBootstrap(nowMs - 24 * 60 * 60 * 1000, options.userTimezone);
+  const candidates = today === yesterday ? [today] : [today, yesterday];
+
+  for (const dateStamp of candidates) {
+    const relativePath = `memory/${dateStamp}.md`;
+    const filePath = path.join(resolvedDir, "memory", `${dateStamp}.md`);
+    const loaded = await readWorkspaceFileWithGuards({ workspaceDir: resolvedDir, filePath });
+    if (!loaded.ok) {
+      continue;
+    }
+    const content = buildTailBoundedDailyMemoryContent(loaded.content, relativePath, maxChars);
+    if (!content) {
+      continue;
+    }
+    return {
+      name: DEFAULT_DAILY_MEMORY_FILENAME,
+      path: filePath,
+      content,
+      missing: false,
+    };
+  }
+  return null;
+}
+
 export async function loadWorkspaceBootstrapFiles(
   dir: string,
-  options: { includeMemory?: boolean } = {},
+  options: {
+    includeMemory?: boolean;
+    includeRecentDailyMemory?: boolean;
+    userTimezone?: string;
+    nowMs?: number;
+    dailyMemoryMaxChars?: number;
+  } = {},
 ): Promise<WorkspaceBootstrapFile[]> {
   const resolvedDir = resolveUserPath(dir);
 
@@ -544,6 +639,16 @@ export async function loadWorkspaceBootstrapFiles(
     const memory = await loadWorkspaceMemoryBootstrapFile(resolvedDir);
     if (memory) {
       result.push(memory);
+    }
+    if (options.includeRecentDailyMemory !== false) {
+      const dailyMemory = await loadWorkspaceRecentDailyMemoryBootstrapFile(resolvedDir, {
+        userTimezone: options.userTimezone,
+        nowMs: options.nowMs,
+        maxChars: options.dailyMemoryMaxChars,
+      });
+      if (dailyMemory) {
+        result.push(dailyMemory);
+      }
     }
   }
   return result;

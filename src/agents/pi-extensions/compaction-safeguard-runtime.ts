@@ -1,5 +1,8 @@
 import type { Api, Model } from "@mariozechner/pi-ai";
-import type { AgentCompactionIdentifierPolicy } from "../../config/types.agent-defaults.js";
+import type {
+  AgentCompactionIdentifierPolicy,
+  AgentThinkingLevelConfig,
+} from "../../config/types.agent-defaults.js";
 import type { CompactionSummaryRunner } from "../compaction-model.runtime.js";
 import { createSessionManagerRuntimeRegistry } from "./session-manager-runtime-registry.js";
 
@@ -12,6 +15,8 @@ export type CompactionSafeguardRuntimeValue = {
   failure?: { code: string; message: string };
   /** Share the bounded concise generator with background compaction. */
   conciseSummary?: boolean;
+  /** Optional thinking level for concise compaction summaries. */
+  thinking?: AgentThinkingLevelConfig;
   /** The dialogue's read tool can reach private evidence beside the transcript. */
   protectedEvidenceReadable?: boolean;
   maxHistoryShare?: number;

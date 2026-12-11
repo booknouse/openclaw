@@ -2,6 +2,15 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.40
+
+### Memory Continuity & Compaction Quality
+
+- Auto-reply/memory: add configurable `agents.defaults.compaction.memoryFlush.{model, thinking, timeoutMs}` (default `120000` ms) with concise language-matching prompt guidance; allow already-running `isolated` background memory flush snapshots to finish writing `memory/YYYY-MM-DD.md` when a new user turn arrives instead of aborting mid-write (explicit user abort still stops immediately).
+- Agents/compaction: add optional `agents.defaults.compaction.thinking` passed through synchronous and background concise compaction summaries, and omit `temperature: 0` on reasoning-enabled and `openai-responses` compaction calls to prevent upstream HTTP 400 errors.
+- Agents/protected-context: strip platform-injected wrappers (`FeengX` page-context tail blocks, `<loongx_system>`, `<ephemeral_context>`, inbound sender metadata, internal runtime notices) and ephemeral `fekl-query-context` / `chat-read-grant` tokens before collecting `<protected-context>` constraints and identifiers.
+- Agents/bootstrap: automatically load a tail-bounded excerpt of the latest daily memory file (`memory/YYYY-MM-DD.md`, falling back to yesterday) in session bootstrap snapshots (pinned per session to preserve KV cache, excluded from subagent/cron/lightweight runs, and working even when `MEMORY.md` is absent).
+
 ## 2026.3.13-cortex.39
 
 ### Reliability & Performance

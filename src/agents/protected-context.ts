@@ -15,7 +15,19 @@ const RECOVERY_NOTICE =
 const CONSTRAINT = /不得|禁止|不要|必须|严禁|只读|do not|must|never/i;
 const IDENTIFIER =
   /(?:\/[\w.@-]+){2,}|\b[\w.-]+\.(?:py|ps1|sh|sql|ts)\b|\b(?:[a-f\d]{12,64}|[A-Z][A-Z\d_]+-\d[\w-]*)\b/g;
+const EPHEMERAL_IDENTIFIER =
+  /(?:\/(?:fekl-query-context|chat-read-grant|loongx_contexts\/feengx_restored_)\b|^chat-[0-9a-f-]{12,}$)/i;
+const PLATFORM_INJECTED_LINE =
+  /(?:FEENGX_AGENT_ACCESS\.md|fekl-query-context|chat-read-grant|loongx_contexts\/feengx_restored_|^本轮回执关联：|^本轮查询上下文：|^FeengX\s*(?:按需手册|会话上下文引用)：|^context_key:\s*feengx:|^loongx_path:.*loongx_contexts\/|^首个请求JSON：\{"operation":"knowledge_map"\}|^客户端SHA256：|查询上下文一小时有效)/i;
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function stripPlatformInjectedWrappers(text: string): string {
+  return text
+    .replace(/Sender \(untrusted metadata\):\s*```json[\s\S]*?```/g, "")
+    .replace(/<loongx_system\s+prompt="[^"]*"\s*\/>/g, "")
+    .replace(/<ephemeral_context>[\s\S]*?<\/ephemeral_context>/g, "")
+    .replace(/(?:^|\n)---\s*FeengX\s*当前页面上下文：[\s\S]*$/g, "");
+}
 
 function isLargeSerializedJsonBlob(value: string): boolean {
   if (value.length < SERIALIZED_JSON_BLOB_MIN_CHARS) {
@@ -131,14 +143,16 @@ export function collectProtectedContext(
   const identifiers = new Set<string>();
   const collect = (line: string, protect: boolean) => {
     const value = line.trim();
-    if (!value) {
+    if (!value || PLATFORM_INJECTED_LINE.test(value)) {
       return;
     }
     if (protect && CONSTRAINT.test(value) && !isLargeSerializedJsonBlob(value)) {
       constraints.add(value);
     }
     for (const match of value.matchAll(IDENTIFIER)) {
-      identifiers.add(match[0]);
+      if (!EPHEMERAL_IDENTIFIER.test(match[0])) {
+        identifiers.add(match[0]);
+      }
     }
   };
   // Old blocks have no trustworthy per-line provenance: preserve their constraints.
@@ -171,11 +185,17 @@ export function collectProtectedContext(
       continue;
     }
     const provenance = normalizeInputProvenance((message as { provenance?: unknown }).provenance);
-    const protect = message.role === "user" && (!provenance || provenance.kind === "external_user");
-    const text =
+    const rawText =
       typeof message.content === "string"
         ? message.content
         : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    const isInternalRuntimeNotice =
+      message.role === "user" && /^\s*OpenClaw runtime context \(internal\):/i.test(rawText);
+    const protect =
+      message.role === "user" &&
+      !isInternalRuntimeNotice &&
+      (!provenance || provenance.kind === "external_user");
+    const text = message.role === "user" ? stripPlatformInjectedWrappers(rawText) : rawText;
     for (const line of text.split("\n")) {
       collect(line, protect);
     }

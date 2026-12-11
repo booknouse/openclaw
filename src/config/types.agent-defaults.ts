@@ -305,6 +305,16 @@ export type AgentDefaultsConfig = {
   sandbox?: AgentSandboxConfig;
 };
 
+export type AgentThinkingLevelConfig =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "adaptive";
+
 export type AgentCompactionMode = "default" | "safeguard";
 export type AgentCompactionPostIndexSyncMode = "off" | "async" | "await";
 export type AgentCompactionIdentifierPolicy = "strict" | "off" | "custom";
@@ -374,6 +384,8 @@ export type AgentCompactionConfig = {
    * When set, compaction uses this model instead of the agent's primary model.
    * Falls back to the primary model when unset. */
   model?: string;
+  /** Optional thinking level for compaction summarization (e.g. "low"). */
+  thinking?: AgentThinkingLevelConfig;
 };
 
 export type AgentCompactionMemoryFlushConfig = {
@@ -381,6 +393,12 @@ export type AgentCompactionMemoryFlushConfig = {
   background?: boolean;
   /** Enable the pre-compaction memory flush (default: true). */
   enabled?: boolean;
+  /** Optional provider/model override for memory flush (e.g. "ddww/loongx-llm"). Falls back to the session model when unset. */
+  model?: string;
+  /** Optional thinking level override for memory flush (e.g. "low"). Falls back to the session thinking level when unset. */
+  thinking?: AgentThinkingLevelConfig;
+  /** Timeout budget in milliseconds for a memory flush turn (default: 120000, max: 300000). */
+  timeoutMs?: number;
   /** Run the memory flush when context is within this many tokens of the compaction threshold. */
   softThresholdTokens?: number;
   /**

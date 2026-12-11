@@ -1,16 +1,23 @@
 import {
   loadWorkspaceBootstrapFiles,
   loadWorkspaceMemoryBootstrapFile,
+  loadWorkspaceRecentDailyMemoryBootstrapFile,
   type WorkspaceBootstrapFile,
 } from "./workspace.js";
 
-type BootstrapSnapshot = { workspaceDir: string; files: Promise<WorkspaceBootstrapFile[]> };
+type BootstrapSnapshot = {
+  workspaceDir: string;
+  files: Promise<WorkspaceBootstrapFile[]>;
+  dailyMemory?: Promise<WorkspaceBootstrapFile | null>;
+};
 const cache = new Map<string, BootstrapSnapshot>();
 
 export async function getOrLoadBootstrapFiles(params: {
   workspaceDir: string;
   sessionKey: string;
   includeMemory?: boolean;
+  userTimezone?: string;
+  dailyMemoryMaxChars?: number;
 }): Promise<WorkspaceBootstrapFile[]> {
   const { workspaceDir, sessionKey } = params;
   let snapshot = cache.get(sessionKey);
@@ -25,11 +32,37 @@ export async function getOrLoadBootstrapFiles(params: {
     });
   }
 
-  // Static instructions stay pinned for this session. Memory is a mutable index.
+  // Static instructions and recent daily memory excerpt stay pinned for this session
+  // so mid-session background memoryFlush appends never invalidate KV cache.
+  // Root MEMORY.md remains a mutable index.
   const files = await snapshot.files;
-  const memory =
-    params.includeMemory !== false ? await loadWorkspaceMemoryBootstrapFile(workspaceDir) : null;
-  return memory ? [...files, memory] : files;
+  if (params.includeMemory === false) {
+    return files;
+  }
+  if (!snapshot.dailyMemory) {
+    const dailyMemory = loadWorkspaceRecentDailyMemoryBootstrapFile(workspaceDir, {
+      userTimezone: params.userTimezone,
+      maxChars: params.dailyMemoryMaxChars,
+    });
+    snapshot.dailyMemory = dailyMemory;
+    dailyMemory.catch(() => {
+      if (snapshot && snapshot.dailyMemory === dailyMemory) {
+        snapshot.dailyMemory = undefined;
+      }
+    });
+  }
+  const [memory, dailyMemory] = await Promise.all([
+    loadWorkspaceMemoryBootstrapFile(workspaceDir),
+    snapshot.dailyMemory,
+  ]);
+  const out = [...files];
+  if (memory) {
+    out.push(memory);
+  }
+  if (dailyMemory) {
+    out.push(dailyMemory);
+  }
+  return out;
 }
 
 export function clearBootstrapSnapshot(sessionKey: string): void {

@@ -100,6 +100,7 @@ export function buildEmbeddedExtensionFactories(params: {
       abortSignal: params.abortSignal,
       timeoutMs: compactionCfg?.timeoutMs,
       conciseSummary: Boolean(compactionModelReference(compactionCfg)),
+      thinking: compactionCfg?.thinking,
       protectedEvidenceReadable: params.protectedEvidenceReadable === true,
       maxHistoryShare: compactionCfg?.maxHistoryShare,
       contextWindowTokens: contextWindowInfo.tokens,

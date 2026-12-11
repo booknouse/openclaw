@@ -5,10 +5,13 @@ import { DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR } from "../../agents/pi-sett
 import { parseNonNegativeByteSize } from "../../config/byte-size.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import { resolveFreshSessionTotalTokens, type SessionEntry } from "../../config/sessions.js";
+import type { ThinkLevel } from "../thinking.js";
 import { SILENT_REPLY_TOKEN } from "../tokens.js";
 
 export const DEFAULT_MEMORY_FLUSH_SOFT_TOKENS = 4000;
 export const DEFAULT_MEMORY_FLUSH_FORCE_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MEMORY_FLUSH_TIMEOUT_MS = 120_000;
+export const MAX_MEMORY_FLUSH_TIMEOUT_MS = 300_000;
 
 const MEMORY_FLUSH_TARGET_HINT =
   "Store durable memories only in memory/YYYY-MM-DD.md (create memory/ if needed).";
@@ -28,6 +31,7 @@ export const DEFAULT_MEMORY_FLUSH_PROMPT = [
   MEMORY_FLUSH_READ_ONLY_HINT,
   MEMORY_FLUSH_APPEND_ONLY_HINT,
   "Do NOT create timestamped variant files (e.g., YYYY-MM-DD-HHMM.md); always use the canonical YYYY-MM-DD.md filename.",
+  "Match the conversation's primary language (use Chinese for Chinese conversations) and keep this append concise (~2,000-3,500 chars max): record only durable facts (latest versions/IDs, confirmed constraints/boundaries, pending tasks, key file paths, and environment pitfalls); omit raw logs, superseded drafts, and temporary tokens/grants.",
   `If nothing to store, reply with ${SILENT_REPLY_TOKEN}.`,
 ].join(" ");
 
@@ -91,6 +95,9 @@ export function resolveMemoryFlushPromptForRun(params: {
 
 export type MemoryFlushSettings = {
   enabled: boolean;
+  model?: string;
+  thinking?: ThinkLevel;
+  timeoutMs: number;
   softThresholdTokens: number;
   /**
    * Force a pre-compaction memory flush when the session transcript reaches this
@@ -110,12 +117,26 @@ const normalizeNonNegativeInt = (value: unknown): number | null => {
   return int >= 0 ? int : null;
 };
 
+const normalizeTimeoutMs = (value: unknown): number => {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_MEMORY_FLUSH_TIMEOUT_MS;
+  }
+  const int = Math.floor(value);
+  if (int < 1_000) {
+    return DEFAULT_MEMORY_FLUSH_TIMEOUT_MS;
+  }
+  return Math.min(int, MAX_MEMORY_FLUSH_TIMEOUT_MS);
+};
+
 export function resolveMemoryFlushSettings(cfg?: OpenClawConfig): MemoryFlushSettings | null {
   const defaults = cfg?.agents?.defaults?.compaction?.memoryFlush;
   const enabled = defaults?.enabled ?? true;
   if (!enabled) {
     return null;
   }
+  const model = defaults?.model?.trim() || undefined;
+  const thinking = defaults?.thinking as ThinkLevel | undefined;
+  const timeoutMs = normalizeTimeoutMs(defaults?.timeoutMs);
   const softThresholdTokens =
     normalizeNonNegativeInt(defaults?.softThresholdTokens) ?? DEFAULT_MEMORY_FLUSH_SOFT_TOKENS;
   const forceFlushTranscriptBytes =
@@ -133,6 +154,9 @@ export function resolveMemoryFlushSettings(cfg?: OpenClawConfig): MemoryFlushSet
 
   return {
     enabled,
+    model,
+    thinking,
+    timeoutMs,
     softThresholdTokens,
     forceFlushTranscriptBytes,
     prompt: ensureNoReplyHint(prompt),

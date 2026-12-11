@@ -96,3 +96,42 @@ it("respects a smaller model output limit without enabling reasoning or tools", 
   expect(f.complete.mock.calls[0][0].reasoning).toBe(false);
   expect(f.complete.mock.calls[0][1]).not.toHaveProperty("tools");
 });
+
+it("passes configured thinking level and omits temperature on openai-responses models", async () => {
+  f.resolve.mockReturnValue({
+    model: {
+      id: "loongx-llm",
+      provider: "ddww",
+      api: "openai-responses",
+      reasoning: true,
+      maxTokens: 4096,
+    } as Model<"openai-responses">,
+  });
+  const withThinking = {
+    ...params,
+    config: {
+      agents: {
+        defaults: {
+          compaction: {
+            model: "ddww/loongx-llm",
+            thinking: "low" as const,
+            background: { enabled: true },
+          },
+        },
+      },
+    },
+  };
+  await summarizeBackgroundContext(withThinking);
+  expect(f.complete.mock.calls[0][0].reasoning).toBe(true);
+  expect(f.complete.mock.calls[0][2]).toMatchObject({
+    maxTokens: 4096,
+    reasoning: "low",
+    signal: params.signal,
+  });
+  expect(f.complete.mock.calls[0][2]).not.toHaveProperty("temperature");
+
+  f.complete.mockClear();
+  await summarizeBackgroundContext(params);
+  expect(f.complete.mock.calls[0][0].reasoning).toBe(false);
+  expect(f.complete.mock.calls[0][2]).not.toHaveProperty("temperature");
+});

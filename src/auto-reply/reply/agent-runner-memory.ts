@@ -496,9 +496,26 @@ export async function runMemoryFlushIfNeeded(params: {
   ]
     .filter(Boolean)
     .join("\n\n");
+  const flushModelOverride = (() => {
+    const raw = memoryFlushSettings.model?.trim();
+    if (!raw) {
+      return undefined;
+    }
+    const slash = raw.indexOf("/");
+    if (slash > 0) {
+      const provider = raw.slice(0, slash).trim();
+      const model = raw.slice(slash + 1).trim();
+      if (provider && model) {
+        return { provider, model };
+      }
+      return undefined;
+    }
+    return { provider: params.followupRun.run.provider, model: raw };
+  })();
   try {
     await runWithModelFallback({
       ...resolveModelFallbackOptions(params.followupRun.run),
+      ...flushModelOverride,
       runId: flushRunId,
       run: async (provider, model, runOptions) => {
         params.opts?.abortSignal?.throwIfAborted();
@@ -515,10 +532,11 @@ export async function runMemoryFlushIfNeeded(params: {
           ...embeddedContext,
           ...senderContext,
           ...runBaseParams,
+          thinkLevel: memoryFlushSettings.thinking ?? runBaseParams.thinkLevel,
           trigger: "memory",
           lane: params.isolated ? "memory-maintenance" : undefined,
           abortSignal: params.opts?.abortSignal,
-          timeoutMs: Math.min(runBaseParams.timeoutMs, 30_000),
+          timeoutMs: Math.min(runBaseParams.timeoutMs, memoryFlushSettings.timeoutMs),
           memoryFlushWritePath,
           prompt: resolveMemoryFlushPromptForRun({
             prompt: memoryFlushSettings.prompt,

@@ -141,10 +141,36 @@ export const AgentDefaultsSchema = z
         postIndexSync: z.enum(["off", "async", "await"]).optional(),
         postCompactionSections: z.array(z.string()).optional(),
         model: z.string().optional(),
+        thinking: z
+          .union([
+            z.literal("off"),
+            z.literal("minimal"),
+            z.literal("low"),
+            z.literal("medium"),
+            z.literal("high"),
+            z.literal("xhigh"),
+            z.literal("max"),
+            z.literal("adaptive"),
+          ])
+          .optional(),
         memoryFlush: z
           .object({
             background: z.boolean().optional(),
             enabled: z.boolean().optional(),
+            model: z.string().trim().min(1).optional(),
+            thinking: z
+              .union([
+                z.literal("off"),
+                z.literal("minimal"),
+                z.literal("low"),
+                z.literal("medium"),
+                z.literal("high"),
+                z.literal("xhigh"),
+                z.literal("max"),
+                z.literal("adaptive"),
+              ])
+              .optional(),
+            timeoutMs: z.number().int().min(1000).max(300000).optional(),
             softThresholdTokens: z.number().int().nonnegative().optional(),
             forceFlushTranscriptBytes: z
               .union([

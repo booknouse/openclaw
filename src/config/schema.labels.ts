@@ -495,9 +495,13 @@ export const FIELD_LABELS: Record<string, string> = {
   "agents.defaults.compaction.models.secondary.model": "Secondary Compaction Model",
   "agents.defaults.compaction.models.secondary.maxConcurrent": "Secondary Model Concurrency",
   "agents.defaults.compaction.model": "Compaction Model Override",
+  "agents.defaults.compaction.thinking": "Compaction Thinking Level",
   "agents.defaults.compaction.memoryFlush": "Compaction Memory Flush",
   "agents.defaults.compaction.memoryFlush.background": "Background Compaction Memory Flush",
   "agents.defaults.compaction.memoryFlush.enabled": "Compaction Memory Flush Enabled",
+  "agents.defaults.compaction.memoryFlush.model": "Compaction Memory Flush Model Override",
+  "agents.defaults.compaction.memoryFlush.thinking": "Compaction Memory Flush Thinking Level",
+  "agents.defaults.compaction.memoryFlush.timeoutMs": "Compaction Memory Flush Timeout (ms)",
   "agents.defaults.compaction.memoryFlush.softThresholdTokens":
     "Compaction Memory Flush Soft Threshold",
   "agents.defaults.compaction.memoryFlush.forceFlushTranscriptBytes":

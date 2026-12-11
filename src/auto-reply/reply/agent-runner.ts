@@ -52,6 +52,7 @@ import { createAudioAsVoiceBuffer, createBlockReplyPipeline } from "./block-repl
 import { resolveEffectiveBlockStreamingConfig } from "./block-streaming.js";
 import { createFollowupRunner } from "./followup-runner.js";
 import { cancelIdleMemoryFlush, scheduleIdleMemoryFlush } from "./idle-memory-flush.js";
+import { resolveMemoryFlushSettings } from "./memory-flush.js";
 import { resolveOriginMessageProvider, resolveOriginMessageTo } from "./origin-routing.js";
 import { readPostCompactionContext } from "./post-compaction-context.js";
 import { resolveActiveRunQueueAction } from "./queue-policy.js";
@@ -727,9 +728,11 @@ export async function runReplyAgent(params: {
 
     if (deferMemoryFlush && sessionKey && storePath && !runResult.meta?.aborted) {
       const memoryRun = { ...followupRun, run: { ...followupRun.run } };
+      const flushSettings = resolveMemoryFlushSettings(cfg);
       scheduleIdleMemoryFlush({
         key: sessionKey,
         isolated: true,
+        timeoutMs: flushSettings?.timeoutMs,
         ready: () =>
           !isEmbeddedPiRunActive(memoryRun.run.sessionId) &&
           getBackgroundCompactionJob(memoryRun.run.sessionFile)?.state !== "running",

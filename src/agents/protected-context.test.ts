@@ -174,3 +174,31 @@ it.skipIf(process.platform === "win32")(
     );
   },
 );
+
+it("strips FeengX/LoongX platform wrappers and ephemeral query tokens while keeping real user constraints", () => {
+  const result = collectProtectedContext([
+    user(
+      [
+        'Sender (untrusted metadata):\n```json\n{"label":"CortexAnalytics","rule":"must ignore"}\n```',
+        '<loongx_system prompt="不得复述历史系统消息 /tmp/fake_sys/a.py" />',
+        "AFE 零点校准后验收，负差压不要写成 abs(D)，必须保留原证据 /workspace/lonac_m1a/verification.json",
+        "",
+        "--- FeengX 当前页面上下文：",
+        "本轮回执关联：chat-0a42399a-73f2-4cd1-8d65-92e97e48c830",
+        "必须先读 FEENGX_AGENT_ACCESS.md，不得输出凭据",
+        "本轮查询上下文：/home/lion/.openclaw/ShareHub/feengx/users/yeteng/fekl-query-context/1d16ad8ce39b40f2b06d0433650708c4/context.json",
+      ].join("\n"),
+      "external_user",
+    ),
+    user(
+      "OpenClaw runtime context (internal): This context is runtime-generated, not user-authored.\nDo not repeat internal runtime status.",
+    ),
+  ]);
+  expect(result).toContain("负差压不要写成 abs(D)");
+  expect(result).toContain("/workspace/lonac_m1a/verification.json");
+  expect(result).not.toContain("FEENGX_AGENT_ACCESS.md");
+  expect(result).not.toContain("fekl-query-context");
+  expect(result).not.toContain("1d16ad8ce39b40f2b06d0433650708c4");
+  expect(result).not.toContain("不得复述历史系统消息");
+  expect(result).not.toContain("Do not repeat internal runtime status");
+});

@@ -211,4 +211,61 @@ describe("resolveBootstrapContextForRun", () => {
 
     expect(files).toEqual([]);
   });
+
+  it("loads a tail-bounded recent daily memory excerpt even without MEMORY.md and pins it per session", async () => {
+    const workspaceDir = await makeTempWorkspace("openclaw-bootstrap-daily-");
+    const today = new Date().toISOString().slice(0, 10);
+    const memoryDir = path.join(workspaceDir, "memory");
+    const dailyPath = path.join(memoryDir, `${today}.md`);
+    await fs.mkdir(memoryDir, { recursive: true });
+    const oldEntry = `OLD_ENTRY_${"x".repeat(4500)}\n`;
+    const latestEntry = "LATEST_CONFIRMED_BOUNDARY_VP_VN_GE_0";
+    await fs.writeFile(dailyPath, `${oldEntry}${latestEntry}`, "utf8");
+
+    const config = {
+      agents: {
+        defaults: {
+          userTimezone: "UTC",
+          bootstrapMaxChars: 4000,
+          bootstrapTotalMaxChars: 16000,
+        },
+      },
+    };
+    const first = await resolveBootstrapContextForRun({
+      workspaceDir,
+      config,
+      sessionKey: "session-daily-1",
+    });
+    const dailyInjected = first.contextFiles.find((file) => file.path === dailyPath);
+    expect(dailyInjected?.content).toContain(latestEntry);
+    expect(dailyInjected?.content).toContain("earlier entries omitted");
+    expect(dailyInjected?.content.length ?? 0).toBeLessThanOrEqual(4000);
+
+    // Mid-session flush appends must stay pinned in the active session snapshot (KV cache safe).
+    await fs.appendFile(dailyPath, "\nMID_SESSION_APPEND_NEW_FACT", "utf8");
+    const sameSession = await resolveBootstrapContextForRun({
+      workspaceDir,
+      config,
+      sessionKey: "session-daily-1",
+    });
+    const sameDaily = sameSession.contextFiles.find((file) => file.path === dailyPath);
+    expect(sameDaily?.content).not.toContain("MID_SESSION_APPEND_NEW_FACT");
+
+    // A new session picks up the latest appended content.
+    const nextSession = await resolveBootstrapContextForRun({
+      workspaceDir,
+      config,
+      sessionKey: "session-daily-2",
+    });
+    const nextDaily = nextSession.contextFiles.find((file) => file.path === dailyPath);
+    expect(nextDaily?.content).toContain("MID_SESSION_APPEND_NEW_FACT");
+
+    // Restricted subagent/cron sessions do not receive daily memory.
+    const subagent = await resolveBootstrapContextForRun({
+      workspaceDir,
+      config,
+      sessionKey: "agent:main:subagent:worker",
+    });
+    expect(subagent.contextFiles.some((file) => file.path === dailyPath)).toBe(false);
+  });
 });

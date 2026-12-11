@@ -1,7 +1,10 @@
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { estimateTokens, generateSummary } from "@mariozechner/pi-coding-agent";
-import type { AgentCompactionIdentifierPolicy } from "../config/types.agent-defaults.js";
+import type {
+  AgentCompactionIdentifierPolicy,
+  AgentThinkingLevelConfig,
+} from "../config/types.agent-defaults.js";
 import { retryAsync } from "../infra/retry.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { runCompactionModelCall } from "./compaction-model-limiter.js";
@@ -224,6 +227,7 @@ async function summarizeChunks(params: {
   modelConcurrency?: number;
   runSummary?: CompactionSummaryRunner;
   concise?: boolean;
+  thinking?: AgentThinkingLevelConfig;
 }): Promise<string> {
   if (params.messages.length === 0) {
     return params.previousSummary ?? DEFAULT_SUMMARY_FALLBACK;
@@ -254,6 +258,7 @@ async function summarizeChunks(params: {
                 customInstructions: effectiveInstructions,
                 identifierPolicy: params.summarizationInstructions?.identifierPolicy,
                 maxOutputTokens: 4096,
+                thinking: params.thinking,
               })
             : generateSummary(
                 chunk,
@@ -322,6 +327,7 @@ export async function summarizeWithFallback(params: {
   modelConcurrency?: number;
   runSummary?: CompactionSummaryRunner;
   concise?: boolean;
+  thinking?: AgentThinkingLevelConfig;
 }): Promise<string> {
   const { messages, contextWindow } = params;
 
@@ -403,6 +409,7 @@ export async function summarizeInStages(params: {
   modelConcurrency?: number;
   runSummary?: CompactionSummaryRunner;
   concise?: boolean;
+  thinking?: AgentThinkingLevelConfig;
   parts?: number;
   minMessagesForSplit?: number;
 }): Promise<string> {

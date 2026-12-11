@@ -10,6 +10,7 @@ const jobs = new Map<string, Job>();
 const cooldownUntil = new Map<string, number>();
 const MAX_PENDING = 128;
 const MAX_RUNNING = 2;
+const DEFAULT_IDLE_MEMORY_FLUSH_TIMEOUT_MS = 120_000;
 const FAILURE_COOLDOWN_MS = 10 * 60_000;
 const MAX_COOLDOWN_ENTRIES = 512;
 let running = 0;
@@ -67,6 +68,16 @@ export function abortIdleMemoryFlush(key: string): boolean {
 }
 
 export async function cancelIdleMemoryFlush(key: string): Promise<boolean> {
+  const existing = jobs.get(key);
+  if (!existing) {
+    return false;
+  }
+  // An isolated flush already running on a detached transcript snapshot does not
+  // contend with the live session writer; let it finish writing memory/YYYY-MM-DD.md
+  // rather than aborting it mid-write when an active user sends the next turn.
+  if (existing.isolated && existing.task) {
+    return false;
+  }
   const job = takeAndAbort(key);
   if (!job) {
     return false;
@@ -82,6 +93,7 @@ export async function cancelIdleMemoryFlush(key: string): Promise<boolean> {
 export function scheduleIdleMemoryFlush(params: {
   key: string;
   isolated?: boolean;
+  timeoutMs?: number;
   ready: () => boolean;
   run: (signal: AbortSignal) => Promise<unknown>;
   onError: () => void;
@@ -93,6 +105,12 @@ export function scheduleIdleMemoryFlush(params: {
   if (isInFailureCooldown(params.key, now)) {
     return;
   }
+  const timeoutMs =
+    typeof params.timeoutMs === "number" &&
+    Number.isFinite(params.timeoutMs) &&
+    params.timeoutMs >= 1_000
+      ? Math.floor(params.timeoutMs)
+      : DEFAULT_IDLE_MEMORY_FLUSH_TIMEOUT_MS;
   const job: Job = { controller: new AbortController(), isolated: params.isolated };
   const expiresAt = now + 5 * 60_000;
   jobs.set(params.key, job);
@@ -115,7 +133,7 @@ export function scheduleIdleMemoryFlush(params: {
         job.timedOut = true;
       }
       job.controller.abort();
-    }, 30_000);
+    }, timeoutMs);
     deadline.unref?.();
     job.task = Promise.resolve()
       .then(() => {
