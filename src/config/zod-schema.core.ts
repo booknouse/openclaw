@@ -239,6 +239,8 @@ export const ModelProviderSchema = z
     injectNumCtxForOpenAICompat: z.boolean().optional(),
     headers: z.record(z.string(), SecretInputSchema.register(sensitive)).optional(),
     authHeader: z.boolean().optional(),
+    maxConcurrent: z.number().int().min(1).max(256).optional(),
+    maxConcurrentPerUser: z.number().int().min(1).max(64).optional(),
     models: z.array(ModelDefinitionSchema),
   })
   .strict();

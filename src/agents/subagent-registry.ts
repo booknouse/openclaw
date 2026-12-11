@@ -51,6 +51,7 @@ import {
 import {
   countActiveDescendantRunsFromRuns,
   countActiveRunsForSessionFromRuns,
+  countActiveRunsForUserFromRuns,
   countPendingDescendantRunsExcludingRunFromRuns,
   countPendingDescendantRunsFromRuns,
   findRunIdsByChildSessionKeyFromRuns,
@@ -1828,6 +1829,10 @@ export function countActiveRunsForSession(requesterSessionKey: string): number {
     getSubagentRunsSnapshotForRead(subagentRuns),
     requesterSessionKey,
   );
+}
+
+export function countActiveRunsForUser(userKey: string): number {
+  return countActiveRunsForUserFromRuns(getSubagentRunsSnapshotForRead(subagentRuns), userKey);
 }
 
 export function countActiveDescendantRuns(rootSessionKey: string): number {

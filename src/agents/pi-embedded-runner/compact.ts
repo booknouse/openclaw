@@ -788,6 +788,7 @@ async function compactEmbeddedPiSessionDirectInner(
           tools.some((tool) => tool.name === "read") &&
           !resolveToolFsConfig({ cfg: params.config, agentId: sessionAgentId }).workspaceOnly,
         agentId: sessionAgentId,
+        sessionKey: params.sessionKey,
         cfg: params.config,
         sessionManager,
         provider,

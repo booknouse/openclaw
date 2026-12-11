@@ -1,13 +1,51 @@
 type Job = {
   isolated?: boolean;
   controller: AbortController;
+  cancelledByUser?: boolean;
+  timedOut?: boolean;
   timer?: NodeJS.Timeout;
   task?: Promise<void>;
 };
 const jobs = new Map<string, Job>();
+const cooldownUntil = new Map<string, number>();
 const MAX_PENDING = 128;
 const MAX_RUNNING = 2;
+const FAILURE_COOLDOWN_MS = 10 * 60_000;
+const MAX_COOLDOWN_ENTRIES = 512;
 let running = 0;
+
+function isInFailureCooldown(key: string, now: number): boolean {
+  const until = cooldownUntil.get(key);
+  if (until === undefined) {
+    return false;
+  }
+  if (now >= until) {
+    cooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordFailureCooldown(key: string, now: number): void {
+  if (cooldownUntil.size >= MAX_COOLDOWN_ENTRIES) {
+    for (const [entryKey, until] of cooldownUntil.entries()) {
+      if (now >= until) {
+        cooldownUntil.delete(entryKey);
+      }
+    }
+    if (cooldownUntil.size >= MAX_COOLDOWN_ENTRIES) {
+      const oldest = cooldownUntil.keys().next().value;
+      if (oldest !== undefined) {
+        cooldownUntil.delete(oldest);
+      }
+    }
+  }
+  cooldownUntil.set(key, now + FAILURE_COOLDOWN_MS);
+}
+
+export function resetIdleMemoryFlushCooldownForTests(): void {
+  cooldownUntil.clear();
+}
 
 /** A new user turn takes priority over this session's internal maintenance. */
 function takeAndAbort(key: string): Job | undefined {
@@ -15,6 +53,7 @@ function takeAndAbort(key: string): Job | undefined {
   if (!job) {
     return undefined;
   }
+  job.cancelledByUser = true;
   if (!job.task) {
     jobs.delete(key);
   }
@@ -50,8 +89,12 @@ export function scheduleIdleMemoryFlush(params: {
   if (jobs.has(params.key) || jobs.size >= MAX_PENDING) {
     return;
   }
+  const now = Date.now();
+  if (isInFailureCooldown(params.key, now)) {
+    return;
+  }
   const job: Job = { controller: new AbortController(), isolated: params.isolated };
-  const expiresAt = Date.now() + 5 * 60_000;
+  const expiresAt = now + 5 * 60_000;
   jobs.set(params.key, job);
   const poll = () => {
     if (jobs.get(params.key) !== job || job.controller.signal.aborted) {
@@ -67,7 +110,12 @@ export function scheduleIdleMemoryFlush(params: {
       return;
     }
     running++;
-    const deadline = setTimeout(() => job.controller.abort(), 30_000);
+    const deadline = setTimeout(() => {
+      if (!job.cancelledByUser) {
+        job.timedOut = true;
+      }
+      job.controller.abort();
+    }, 30_000);
     deadline.unref?.();
     job.task = Promise.resolve()
       .then(() => {
@@ -75,8 +123,17 @@ export function scheduleIdleMemoryFlush(params: {
         return params.run(job.controller.signal);
       })
       .then(
-        () => {},
         () => {
+          if (job.timedOut && !job.cancelledByUser) {
+            recordFailureCooldown(params.key, Date.now());
+          } else if (!job.controller.signal.aborted) {
+            cooldownUntil.delete(params.key);
+          }
+        },
+        () => {
+          if (!job.cancelledByUser) {
+            recordFailureCooldown(params.key, Date.now());
+          }
           if (!job.controller.signal.aborted) {
             params.onError();
           }

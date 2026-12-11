@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cancelIdleMemoryFlush, scheduleIdleMemoryFlush } from "./idle-memory-flush.js";
+import {
+  cancelIdleMemoryFlush,
+  resetIdleMemoryFlushCooldownForTests,
+  scheduleIdleMemoryFlush,
+} from "./idle-memory-flush.js";
 
-beforeEach(() => vi.useFakeTimers());
+beforeEach(() => {
+  vi.useFakeTimers();
+  resetIdleMemoryFlushCooldownForTests();
+});
 afterEach(async () => {
   for (const key of ["a", "b", "c"]) {
     await cancelIdleMemoryFlush(key);
   }
+  resetIdleMemoryFlushCooldownForTests();
   vi.useRealTimers();
 });
 
@@ -68,5 +76,39 @@ describe("idle memory maintenance", () => {
     expect(signals[0].aborted).toBe(true);
     expect(signals[1].aborted).toBe(true);
     expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it("cools down a session after timeout/failure without penalizing user cancellation", async () => {
+    const runTimeout = vi.fn((signal: AbortSignal) => {
+      return new Promise((resolve) =>
+        signal.addEventListener("abort", () => resolve(undefined), { once: true }),
+      );
+    });
+    scheduleIdleMemoryFlush({ key: "a", ready: () => true, run: runTimeout, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(runTimeout).toHaveBeenCalledTimes(1);
+    // Hit 30s deadline -> triggers 10-minute cooldown for session "a".
+    await vi.advanceTimersByTimeAsync(30000);
+
+    // Rescheduling immediately during cooldown is skipped.
+    const retryRun = vi.fn().mockResolvedValue(undefined);
+    scheduleIdleMemoryFlush({ key: "a", ready: () => true, run: retryRun, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(retryRun).not.toHaveBeenCalled();
+
+    // After 10 minutes, session "a" is eligible again.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    scheduleIdleMemoryFlush({ key: "a", ready: () => true, run: retryRun, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(retryRun).toHaveBeenCalledTimes(1);
+
+    // User cancellation (new user turn) must NOT trigger failure cooldown.
+    scheduleIdleMemoryFlush({ key: "b", ready: () => true, run: runTimeout, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(2000);
+    await cancelIdleMemoryFlush("b");
+    const afterCancel = vi.fn().mockResolvedValue(undefined);
+    scheduleIdleMemoryFlush({ key: "b", ready: () => true, run: afterCancel, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(afterCancel).toHaveBeenCalledTimes(1);
   });
 });

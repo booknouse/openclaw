@@ -590,6 +590,9 @@ export async function runMemoryFlushIfNeeded(params: {
     }
   } catch (err) {
     logVerbose(`memory flush run failed: ${String(err)}`);
+    if (params.isolated) {
+      throw err;
+    }
   }
 
   return activeSessionEntry;

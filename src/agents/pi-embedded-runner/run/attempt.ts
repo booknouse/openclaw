@@ -62,6 +62,11 @@ import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
 import { resolveOpenClawDocsPath } from "../../docs-path.js";
 import { isTimeoutError } from "../../failover-error.js";
 import { resolveImageSanitizationLimits } from "../../image-sanitization.js";
+import {
+  resolveLlmConcurrencyPriority,
+  resolveLlmConcurrencyUserKey,
+  wrapStreamFnWithLlmConcurrency,
+} from "../../llm-concurrency-limiter.js";
 import { resolveMemoryPromptMode } from "../../memory-prompt-mode.js";
 import {
   clearMemoryTurnTailSeries,
@@ -1881,6 +1886,7 @@ export async function runEmbeddedAttempt(
           !resolveToolFsConfig({ cfg: params.config, agentId: sessionAgentId }).workspaceOnly &&
           params.trigger !== "memory",
         agentId: sessionAgentId,
+        sessionKey: params.sessionKey,
         runId: params.runId,
         abortSignal: runAbortController.signal,
         cfg: params.config,
@@ -2425,7 +2431,23 @@ export async function runEmbeddedAttempt(
 
       activeSession.agent.streamFn = wrapStreamWithResponsesToolScope(activeSession.agent.streamFn);
 
-      const boundedStream = activeSession.agent.streamFn;
+      const llmConcurrencyUserKey = resolveLlmConcurrencyUserKey({
+        sessionKey: params.sessionKey,
+        agentId: sessionAgentId,
+        spawnedBy: params.spawnedBy ?? undefined,
+      });
+      const llmConcurrencyPriority = resolveLlmConcurrencyPriority({
+        sessionKey: params.sessionKey,
+        trigger: params.trigger,
+      });
+      const boundedStream = wrapStreamFnWithLlmConcurrency({
+        baseStreamFn: activeSession.agent.streamFn,
+        provider: params.provider,
+        userKey: llmConcurrencyUserKey,
+        priority: llmConcurrencyPriority,
+        cfg: params.config,
+        abortSignal: runAbortController.signal,
+      });
       activeSession.agent.streamFn = async (model, context, options) => {
         await assertSessionTranscriptBudget(params.sessionFile);
         // The SDK may resume prompt() after a cancelled pre-prompt compaction.

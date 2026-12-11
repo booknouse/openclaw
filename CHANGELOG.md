@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.39
+
+### Reliability & Performance
+
+- Agents/LLM concurrency: add an optional, hot-reloadable two-tier LLM request concurrency limiter (`models.providers.<provider>.maxConcurrent` and `models.providers.<provider>.maxConcurrentPerUser`) with priority queuing (`interactive` > `subagent` > `background` + 30s aging), outer-wrapped outside `wrapStreamFnWithIdleTimeout` in `attempt.ts` and around compaction summaries in `compaction-model.runtime.ts`, and keyed by LoongX `:tenant:<username>:` lineage (with `agentId` fallback) so shared virtual-employee agents isolate concurrency per user while preventing upstream 429 concurrency bursts.
+- Agents/subagents: add optional `agents.defaults.subagents.maxChildrenPerUser` enforced in `spawnSubagentDirect` via `countActiveRunsForUser` across all personal and shared virtual-employee sessions belonging to the same LoongX user (including nested subagent lineage).
+- Auto-reply/memory: add a 10-minute per-session failure cooldown in `idle-memory-flush.ts` (and rethrow isolated flush errors from `runMemoryFlushIfNeeded`) when background `memoryFlush` times out or fails, without penalizing user-initiated cancellations.
+
 ## 2026.3.13-cortex.38
 
 ### Reliability & Performance

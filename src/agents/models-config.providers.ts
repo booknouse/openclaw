@@ -561,6 +561,19 @@ export function normalizeProviders(params: {
       normalizedProvider = antigravityNormalized;
     }
 
+    if (
+      normalizedProvider.maxConcurrent !== undefined ||
+      normalizedProvider.maxConcurrentPerUser !== undefined
+    ) {
+      const {
+        maxConcurrent: _maxConcurrent,
+        maxConcurrentPerUser: _maxConcurrentPerUser,
+        ...rest
+      } = normalizedProvider;
+      normalizedProvider = rest;
+      mutated = true;
+    }
+
     const existing = next[normalizedKey];
     if (existing) {
       // Keep deterministic behavior if users accidentally define duplicate

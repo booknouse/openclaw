@@ -16,6 +16,7 @@ export async function summarizeBackgroundContext(
   const { resolveCompactionModel } = await import("./compaction-model.runtime.js");
   const { runSummary } = await resolveCompactionModel({
     agentId: resolveSessionAgentId({ sessionKey: params.sessionKey, config: params.config }),
+    sessionKey: params.sessionKey,
     cfg: params.config!,
     provider: params.provider,
     agentDir: params.agentDir,

@@ -61,6 +61,10 @@ export type ModelProviderConfig = {
   injectNumCtxForOpenAICompat?: boolean;
   headers?: Record<string, SecretInput>;
   authHeader?: boolean;
+  /** Maximum concurrent in-flight model API requests for this provider (global per gateway process). */
+  maxConcurrent?: number;
+  /** Maximum concurrent in-flight model API requests per user/tenant for this provider. */
+  maxConcurrentPerUser?: number;
   models: ModelDefinitionConfig[];
 };
 

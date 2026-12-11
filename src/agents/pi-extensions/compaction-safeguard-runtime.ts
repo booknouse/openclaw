@@ -5,6 +5,7 @@ import { createSessionManagerRuntimeRegistry } from "./session-manager-runtime-r
 
 export type CompactionSafeguardRuntimeValue = {
   agentId?: string;
+  sessionKey?: string;
   runId?: string;
   abortSignal?: AbortSignal;
   timeoutMs?: number;

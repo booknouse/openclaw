@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   countActiveRunsForSessionFromRuns,
+  countActiveRunsForUserFromRuns,
   countPendingDescendantRunsExcludingRunFromRuns,
   countPendingDescendantRunsFromRuns,
   listRunsForRequesterFromRuns,
@@ -383,5 +384,40 @@ describe("subagent registry query regressions", () => {
     ]);
 
     expect(shouldIgnorePostCompletionAnnounceForSessionFromRuns(runs, childSessionKey)).toBe(false);
+  });
+
+  it("counts active runs per LoongX user across sessions and shared virtual employees", () => {
+    const runs = toRunMap([
+      makeRun({
+        runId: "hhq-conv1-sub1",
+        childSessionKey: "agent:hehengqiang:subagent:c1",
+        requesterSessionKey: "agent:hehengqiang:tenant:hehengqiang:web:conv-1:role:user",
+      }),
+      makeRun({
+        runId: "hhq-conv2-sub1",
+        childSessionKey: "agent:hehengqiang:subagent:c2",
+        requesterSessionKey: "agent:hehengqiang:tenant:hehengqiang:web:conv-2:role:user",
+      }),
+      makeRun({
+        runId: "hhq-ve-sub1",
+        childSessionKey: "agent:erp_manager:subagent:c3",
+        requesterSessionKey: "agent:erp_manager:tenant:hehengqiang:web:conv-3:role:user",
+      }),
+      makeRun({
+        runId: "hhq-ended",
+        childSessionKey: "agent:hehengqiang:subagent:c4",
+        requesterSessionKey: "agent:hehengqiang:tenant:hehengqiang:web:conv-1:role:user",
+        endedAt: 500,
+      }),
+      makeRun({
+        runId: "other-ve-sub1",
+        childSessionKey: "agent:erp_manager:subagent:c5",
+        requesterSessionKey: "agent:erp_manager:tenant:zhujinqiao:web:conv-9:role:user",
+      }),
+    ]);
+
+    expect(countActiveRunsForUserFromRuns(runs, "hehengqiang")).toBe(3);
+    expect(countActiveRunsForUserFromRuns(runs, "zhujinqiao")).toBe(1);
+    expect(countActiveRunsForUserFromRuns(runs, "erp_manager")).toBe(0);
   });
 });

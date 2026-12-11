@@ -1,5 +1,36 @@
+import { parseAgentSessionKey } from "../routing/session-key.js";
 import type { DeliveryContext } from "../utils/delivery-context.js";
+import { extractTenantUserFromSessionKey } from "./llm-concurrency-user.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
+
+function resolveUserKeyForRun(
+  runs: Map<string, SubagentRunRecord>,
+  entry: SubagentRunRecord,
+): string {
+  const visited = new Set<string>();
+  let current: string | undefined = resolveControllerSessionKey(entry);
+  let hops = 0;
+  while (current && hops < 8) {
+    if (visited.has(current)) {
+      break;
+    }
+    visited.add(current);
+    const tenant = extractTenantUserFromSessionKey(current);
+    if (tenant) {
+      return tenant;
+    }
+    const parentRun = findLatestRunForChildSession(runs, current);
+    if (!parentRun) {
+      break;
+    }
+    current = resolveControllerSessionKey(parentRun);
+    hops += 1;
+  }
+  const parsed = parseAgentSessionKey(
+    current ?? entry.requesterSessionKey ?? entry.childSessionKey,
+  );
+  return (parsed?.agentId?.trim() || "default").toLowerCase();
+}
 
 function resolveControllerSessionKey(entry: SubagentRunRecord): string {
   return entry.controllerSessionKey?.trim() || entry.requesterSessionKey;
@@ -146,6 +177,26 @@ export function countActiveRunsForSessionFromRuns(
       continue;
     }
     if (pendingDescendantCount(entry.childSessionKey) > 0) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function countActiveRunsForUserFromRuns(
+  runs: Map<string, SubagentRunRecord>,
+  userKey: string,
+): number {
+  const normalizedUser = userKey.trim().toLowerCase();
+  if (!normalizedUser) {
+    return 0;
+  }
+  let count = 0;
+  for (const entry of runs.values()) {
+    if (typeof entry.endedAt === "number") {
+      continue;
+    }
+    if (resolveUserKeyForRun(runs, entry) === normalizedUser) {
       count += 1;
     }
   }

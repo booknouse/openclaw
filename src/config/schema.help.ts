@@ -723,6 +723,10 @@ export const FIELD_HELP: Record<string, string> = {
     "Static HTTP headers merged into provider requests for tenant routing, proxy auth, or custom gateway requirements. Use this sparingly and keep sensitive header values in secrets.",
   "models.providers.*.authHeader":
     "When true, credentials are sent via the HTTP Authorization header even if alternate auth is possible. Use this only when your provider or proxy explicitly requires Authorization forwarding.",
+  "models.providers.*.maxConcurrent":
+    "Maximum concurrent in-flight model API requests allowed for this provider across the gateway process. Requests beyond the cap queue instead of hitting upstream 429 concurrency limits.",
+  "models.providers.*.maxConcurrentPerUser":
+    "Maximum concurrent in-flight model API requests allowed per user/tenant on this provider. Prevents a single user opening multiple sessions or subagents from saturating shared provider capacity.",
   "models.providers.*.models":
     "Declared model list for a provider including identifiers, metadata, and optional compatibility/cost hints. Keep IDs exact to provider catalog values so selection and fallback resolve correctly.",
   "models.bedrockDiscovery":

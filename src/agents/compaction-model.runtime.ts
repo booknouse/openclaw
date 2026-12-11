@@ -4,6 +4,7 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 import { compactionModelPools } from "./compaction-model-config.js";
 import { runCompactionModelCall } from "./compaction-model-limiter.js";
 import { DEFAULT_CONTEXT_TOKENS } from "./defaults.js";
+import { resolveLlmConcurrencyUserKey, runWithLlmConcurrency } from "./llm-concurrency-limiter.js";
 import { getApiKeyForModel } from "./model-auth.js";
 import { withAgentUserAgent } from "./model-user-agent.js";
 import { resolveModel } from "./pi-embedded-runner/model.js";
@@ -19,6 +20,7 @@ export type CompactionSummaryRunner = <T>(
 export async function resolveCompactionModel(params: {
   cfg: OpenClawConfig;
   agentId?: string;
+  sessionKey?: string;
   provider: string;
   agentDir?: string;
   authProfileId?: string;
@@ -58,6 +60,10 @@ export async function resolveCompactionModel(params: {
   };
   const model = models[0].model;
   const apiKey = await getKey(model);
+  const userKey = resolveLlmConcurrencyUserKey({
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+  });
   const runSummary: CompactionSummaryRunner = (signal, run) =>
     runCompactionModelCall({
       signal,
@@ -66,13 +72,23 @@ export async function resolveCompactionModel(params: {
         const selected = models.find((pool) => pool.key === key)!.model;
         const selectedKey = selected === model ? apiKey : await getKey(selected);
         signal.throwIfAborted();
-        const startedAt = Date.now();
-        log.debug(`summary request start model=${key}`);
-        try {
-          return await run(selected, selectedKey);
-        } finally {
-          log.debug(`summary request end model=${key} durationMs=${Date.now() - startedAt}`);
-        }
+        return runWithLlmConcurrency({
+          provider: selected.provider,
+          userKey,
+          priority: "background",
+          cfg: params.cfg,
+          signal,
+          run: async () => {
+            signal.throwIfAborted();
+            const startedAt = Date.now();
+            log.debug(`summary request start model=${key}`);
+            try {
+              return await run(selected, selectedKey);
+            } finally {
+              log.debug(`summary request end model=${key} durationMs=${Date.now() - startedAt}`);
+            }
+          },
+        });
       },
     });
   return {

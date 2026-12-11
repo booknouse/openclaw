@@ -17,6 +17,7 @@ import { normalizeDeliveryContext } from "../utils/delivery-context.js";
 import { resolveAgentConfig } from "./agent-scope.js";
 import { COST_TASK_RECEIPT_PROMPT, getCostTaskSpawnContext } from "./cost-task-protocol.js";
 import { AGENT_LANE_SUBAGENT } from "./lanes.js";
+import { resolveUserKeyFromSessionLineage } from "./llm-concurrency-user.js";
 import { resolveSubagentSpawnModelSelection } from "./model-selection.js";
 import { resolveSandboxRuntimeStatus } from "./sandbox/runtime-status.js";
 import {
@@ -32,7 +33,7 @@ import {
 } from "./subagent-attachments.js";
 import { resolveSubagentCapabilities } from "./subagent-capabilities.js";
 import { getSubagentDepthFromSessionStore } from "./subagent-depth.js";
-import { countActiveRunsForSession, registerSubagentRun } from "./subagent-registry.js";
+import * as subagentRegistry from "./subagent-registry.js";
 import { readStringParam } from "./tools/common.js";
 import {
   resolveDisplaySessionKey,
@@ -392,12 +393,36 @@ export async function spawnSubagentDirect(
   }
 
   const maxChildren = cfg.agents?.defaults?.subagents?.maxChildrenPerAgent ?? 5;
-  const activeChildren = countActiveRunsForSession(requesterInternalKey);
+  const activeChildren = subagentRegistry.countActiveRunsForSession(requesterInternalKey);
   if (activeChildren >= maxChildren) {
     return {
       status: "forbidden",
       error: `sessions_spawn has reached max active children for this session (${activeChildren}/${maxChildren})`,
     };
+  }
+
+  const rawMaxChildrenPerUser = cfg.agents?.defaults?.subagents?.maxChildrenPerUser;
+  if (
+    typeof rawMaxChildrenPerUser === "number" &&
+    Number.isFinite(rawMaxChildrenPerUser) &&
+    typeof subagentRegistry.countActiveRunsForUser === "function"
+  ) {
+    const maxChildrenPerUser = Math.max(1, Math.floor(rawMaxChildrenPerUser));
+    const requesterUserKey = resolveUserKeyFromSessionLineage({
+      sessionKey: requesterInternalKey,
+      agentId: parseAgentSessionKey(requesterInternalKey)?.agentId,
+      resolveParentSessionKey: (childKey) =>
+        typeof subagentRegistry.resolveRequesterForChildSession === "function"
+          ? subagentRegistry.resolveRequesterForChildSession(childKey)?.requesterSessionKey
+          : undefined,
+    });
+    const activeUserChildren = subagentRegistry.countActiveRunsForUser(requesterUserKey);
+    if (activeUserChildren >= maxChildrenPerUser) {
+      return {
+        status: "forbidden",
+        error: `sessions_spawn has reached max active children for user ${requesterUserKey} (${activeUserChildren}/${maxChildrenPerUser})`,
+      };
+    }
   }
 
   const requesterAgentId = normalizeAgentId(
@@ -759,7 +784,7 @@ export async function spawnSubagentDirect(
   }
 
   try {
-    registerSubagentRun({
+    subagentRegistry.registerSubagentRun({
       runId: childRunId,
       childSessionKey,
       controllerSessionKey: requesterInternalKey,

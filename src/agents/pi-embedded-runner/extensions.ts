@@ -64,6 +64,7 @@ function resolveCompactionMode(cfg?: OpenClawConfig): "default" | "safeguard" {
 
 export function buildEmbeddedExtensionFactories(params: {
   agentId?: string;
+  sessionKey?: string;
   runId?: string;
   cfg: OpenClawConfig | undefined;
   sessionManager: SessionManager;
@@ -94,6 +95,7 @@ export function buildEmbeddedExtensionFactories(params: {
     });
     setCompactionSafeguardRuntime(params.sessionManager, {
       agentId: params.agentId,
+      sessionKey: params.sessionKey,
       runId: params.runId,
       abortSignal: params.abortSignal,
       timeoutMs: compactionCfg?.timeoutMs,
@@ -115,6 +117,7 @@ export function buildEmbeddedExtensionFactories(params: {
               const { resolveCompactionModel } = await import("../compaction-model.runtime.js");
               return resolveCompactionModel({
                 agentId: params.agentId,
+                sessionKey: params.sessionKey,
                 cfg: params.cfg!,
                 provider: params.compactionProvider ?? params.provider,
                 agentDir: params.agentDir,
