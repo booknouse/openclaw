@@ -10,6 +10,7 @@ import {
 import type { OpenClawConfig } from "../config/config.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+import { sanitizeUtf16Surrogates } from "../utils.js";
 import {
   cancelBackgroundCompaction,
   claimBackgroundCompaction,
@@ -134,7 +135,7 @@ export function commitReadyBackgroundCompaction(params: BackgroundCompactionPara
     cancelBackgroundCompaction(params.sessionFile);
     return false;
   }
-  const summary = job.summary! + (job.protectedContext ?? "");
+  const summary = sanitizeUtf16Surrogates(job.summary! + (job.protectedContext ?? ""));
   try {
     collectProtectedContext([], job.protectedContext, {
       sessionFile: params.protectedEvidenceReadable ? params.sessionFile : undefined,

@@ -271,6 +271,34 @@ export function truncateUtf16Safe(input: string, maxLen: number): string {
   return sliceUtf16Safe(input, 0, limit);
 }
 
+/** Replace lone UTF-16 surrogates with U+FFFD so strings serialize to valid UTF-8. */
+export function sanitizeUtf16Surrogates(input: string): string {
+  if (!input) {
+    return input;
+  }
+  const maybeToWellFormed = (input as string & { toWellFormed?: () => string }).toWellFormed;
+  if (typeof maybeToWellFormed === "function") {
+    return maybeToWellFormed.call(input);
+  }
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const codeUnit = input.charCodeAt(i);
+    if (isHighSurrogate(codeUnit)) {
+      if (i + 1 < input.length && isLowSurrogate(input.charCodeAt(i + 1))) {
+        out += input.slice(i, i + 2);
+        i += 1;
+      } else {
+        out += "\ufffd";
+      }
+    } else if (isLowSurrogate(codeUnit)) {
+      out += "\ufffd";
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
 export function resolveUserPath(
   input: string,
   env: NodeJS.ProcessEnv = process.env,

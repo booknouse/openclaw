@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import type { ImageContent, TextContent, ToolResultMessage } from "@mariozechner/pi-ai";
 import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import { sliceUtf16Safe } from "../../../utils.js";
 import type { EffectiveContextPruningSettings } from "./settings.js";
 import { makeToolPrunablePredicate } from "./tools.js";
 
@@ -70,7 +71,7 @@ function takeHeadFromJoinedText(parts: string[], maxChars: number): string {
       out += p;
       remaining -= p.length;
     } else {
-      out += p.slice(0, remaining);
+      out += sliceUtf16Safe(p, 0, remaining);
       remaining = 0;
     }
   }
@@ -89,7 +90,7 @@ function takeTailFromJoinedText(parts: string[], maxChars: number): string {
       out.push(p);
       remaining -= p.length;
     } else {
-      out.push(p.slice(p.length - remaining));
+      out.push(sliceUtf16Safe(p, p.length - remaining));
       remaining = 0;
       break;
     }

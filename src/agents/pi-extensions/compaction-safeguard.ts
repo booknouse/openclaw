@@ -11,6 +11,7 @@ import { extractSections } from "../../auto-reply/reply/post-compaction-context.
 import { openBoundaryFile } from "../../infra/boundary-file-read.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { extractKeywords, isQueryStopWordToken } from "../../memory/query-expansion.js";
+import { sanitizeUtf16Surrogates, truncateUtf16Safe } from "../../utils.js";
 import { CompactionTimeoutError, withCompactionDeadline } from "../compaction-budget.js";
 import { compactionSummaryFits } from "../compaction-summary.js";
 import {
@@ -106,7 +107,7 @@ function truncateFailureText(text: string, maxChars: number): string {
   if (text.length <= maxChars) {
     return text;
   }
-  return `${text.slice(0, Math.max(0, maxChars - 3))}...`;
+  return `${truncateUtf16Safe(text, Math.max(0, maxChars - 3))}...`;
 }
 
 function formatToolFailureMeta(details: unknown): string | undefined {
@@ -409,7 +410,7 @@ function formatPreservedTurnsSection(messages: AgentMessage[]): string {
       }
       const trimmed =
         rendered.length > MAX_RECENT_TURN_TEXT_CHARS
-          ? `${rendered.slice(0, MAX_RECENT_TURN_TEXT_CHARS)}...`
+          ? `${truncateUtf16Safe(rendered, MAX_RECENT_TURN_TEXT_CHARS)}...`
           : rendered;
       return `- ${roleLabel}: ${trimmed}`;
     })
@@ -703,7 +704,7 @@ async function readWorkspaceContextForSummary(): Promise<string> {
     const combined = sections.join("\n\n");
     const safeContent =
       combined.length > MAX_SUMMARY_CONTEXT_CHARS
-        ? combined.slice(0, MAX_SUMMARY_CONTEXT_CHARS) + "\n...[truncated]..."
+        ? truncateUtf16Safe(combined, MAX_SUMMARY_CONTEXT_CHARS) + "\n...[truncated]..."
         : combined;
 
     return `\n\n<workspace-critical-rules>\n${safeContent}\n</workspace-critical-rules>`;
@@ -1027,7 +1028,7 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
 
       return {
         compaction: {
-          summary,
+          summary: sanitizeUtf16Surrogates(summary),
           firstKeptEntryId: preparation.firstKeptEntryId,
           tokensBefore: preparation.tokensBefore,
           details: { readFiles, modifiedFiles },

@@ -686,6 +686,51 @@ describe("compaction-safeguard recent-turn preservation", () => {
     expect(appendSummarySection("", "")).toBe("");
   });
 
+  it("does not split UTF-16 surrogate pairs when truncating preserved turns or tool failures", () => {
+    const hasLoneSurrogate = (value: string) => {
+      for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) {
+            return true;
+          }
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Place 🟢 (2 UTF-16 code units: \ud83d\udfe2) across the 600-char preserved-turn boundary.
+    const preserved = formatPreservedTurnsSection([
+      {
+        role: "assistant",
+        content: [{ type: "text", text: `${"a".repeat(599)}🟢 保留` }],
+        timestamp: 1,
+      } as unknown as AgentMessage,
+    ]);
+    expect(preserved).toContain(`${"a".repeat(599)}...`);
+    expect(hasLoneSurrogate(preserved)).toBe(false);
+
+    // Place 🟢 across the 237-char tool-failure truncation boundary (240 - 3).
+    const failures = formatToolFailuresSection(
+      collectToolFailures([
+        {
+          role: "toolResult",
+          toolCallId: "call_surrogate",
+          toolName: "exec",
+          isError: true,
+          content: [{ type: "text", text: `${"b".repeat(236)}🟢 failed detail` }],
+          timestamp: 2,
+        } as unknown as AgentMessage,
+      ]),
+    );
+    expect(failures).toContain(`${"b".repeat(236)}...`);
+    expect(hasLoneSurrogate(failures)).toBe(false);
+  });
+
   it("clamps preserve count into a safe range", () => {
     expect(resolveRecentTurnsPreserve(undefined)).toBe(3);
     expect(resolveRecentTurnsPreserve(-1)).toBe(0);

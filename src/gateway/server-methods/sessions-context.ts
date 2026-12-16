@@ -27,6 +27,7 @@ import { stripToolResultDetails } from "../../agents/session-transcript-repair.j
 import { countActiveDescendantRuns } from "../../agents/subagent-registry.js";
 import { loadConfig } from "../../config/config.js";
 import { loadSessionStore } from "../../config/sessions.js";
+import { sanitizeUtf16Surrogates } from "../../utils.js";
 import { ErrorCodes, errorShape } from "../protocol/index.js";
 import { readBoundedSessionContext } from "../session-bounded-context.js";
 import {
@@ -213,12 +214,16 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
       : undefined;
   const committedText =
     params.handoff === true && snapshot.complete
-      ? serializeConversation(convertToLlm(stripToolResultDetails(messages)))
+      ? sanitizeUtf16Surrogates(
+          serializeConversation(convertToLlm(stripToolResultDetails(messages))),
+        )
       : undefined;
   const handoff =
     params.handoff === true && snapshot.complete
       ? ready
-        ? serializeConversation(convertToLlm(stripToolResultDetails(effectiveMessages)))
+        ? sanitizeUtf16Surrogates(
+            serializeConversation(convertToLlm(stripToolResultDetails(effectiveMessages))),
+          )
         : committedText
       : undefined;
   const handoffFits =

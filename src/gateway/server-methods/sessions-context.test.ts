@@ -279,3 +279,18 @@ it("reads live compression lock even when the usage snapshot is cached", async (
   const idle = (await request({ key: "key" })).mock.calls[0][1];
   expect(idle.compaction.blocking).toBe(false);
 });
+
+it("sanitizes lone UTF-16 surrogates from persisted compaction summaries on handoff and checkpoint export", async () => {
+  const manager = SessionManager.open(fixture.file);
+  const kept = manager.getBranch().at(-1)!;
+  manager.appendCompaction("| 8 | 🟢 保留 |\n| 9 | Step 2 | \ud83d...", kept.id, 10000);
+  const body = (await request({ key: "key", handoff: true })).mock.calls[0][1];
+  expect(body.handoff.complete).toBe(true);
+  expect(body.checkpoint.complete).toBe(true);
+  for (const text of [body.handoff.text, body.checkpoint.text]) {
+    expect(text).toContain("🟢 保留");
+    expect(text).toContain("\ufffd...");
+    expect(text).not.toContain("\ud83d...");
+    expect((text as string & { isWellFormed: () => boolean }).isWellFormed()).toBe(true);
+  }
+});

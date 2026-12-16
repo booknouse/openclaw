@@ -237,4 +237,43 @@ describe("pruneContextMessages", () => {
     const toolResult = result[1] as Extract<AgentMessage, { role: "toolResult" }>;
     expect(toolResult.content).toEqual([{ type: "text", text: placeholder }]);
   });
+
+  it("does not split UTF-16 surrogate pairs when soft-trimming tool result head and tail", () => {
+    const text = `${"x".repeat(9)}🟢${"y".repeat(200)}🟢${"z".repeat(9)}`;
+    const messages: AgentMessage[] = [
+      makeUser("check"),
+      makeToolResult([{ type: "text", text }]),
+      makeAssistant([{ type: "text", text: "ok" }]),
+    ];
+
+    const result = pruneContextMessages({
+      messages,
+      settings: {
+        ...DEFAULT_CONTEXT_PRUNING_SETTINGS,
+        keepLastAssistants: 1,
+        softTrimRatio: 0,
+        hardClearRatio: 1,
+        minPrunableToolChars: 1,
+        softTrim: {
+          maxChars: 50,
+          headChars: 10,
+          tailChars: 10,
+        },
+        hardClear: {
+          enabled: false,
+          placeholder: "[cleared]",
+        },
+      },
+      ctx: CONTEXT_WINDOW_1M,
+      isToolPrunable: () => true,
+      contextWindowTokensOverride: 10,
+    });
+
+    const toolResult = result[1] as Extract<AgentMessage, { role: "toolResult" }>;
+    const trimmedText = (toolResult.content[0] as { type: "text"; text: string }).text;
+    expect(trimmedText).toContain("xxxxxxxxx\n...\nzzzzzzzzz");
+    expect(trimmedText).toBe(
+      (trimmedText as string & { toWellFormed: () => string }).toWellFormed(),
+    );
+  });
 });

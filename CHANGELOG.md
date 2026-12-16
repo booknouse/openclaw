@@ -2,6 +2,13 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.41
+
+### Compaction & UTF-16 Safety
+
+- Agents/compaction: replace raw `.slice()` truncations in `compaction-safeguard.ts` (`formatPreservedTurnsSection`, `truncateFailureText`, `readWorkspaceContextForSummary`) and `context-pruning/pruner.ts` (`takeHeadFromJoinedText`, `takeTailFromJoinedText`) with UTF-16 surrogate-pair-safe `truncateUtf16Safe` / `sliceUtf16Safe` so 4-byte emoji characters are never split into lone high/low surrogates.
+- Utils & Gateway/sessions.context: add `sanitizeUtf16Surrogates` (backed by native `String.prototype.toWellFormed` when available) and sanitize compaction summaries on persist (`compaction-safeguard.ts`, `background-compaction.ts`) as well as `sessions.context` `handoff` / `checkpoint` exports (`sessions-context.ts`) so previously compacted transcripts also emit valid UTF-8.
+
 ## 2026.3.13-cortex.40
 
 ### Memory Continuity & Compaction Quality
