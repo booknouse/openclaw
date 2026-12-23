@@ -89,46 +89,123 @@ function isSilentReplyLeadFragment(text: string): boolean {
   return SILENT_REPLY_TOKEN.startsWith(normalized);
 }
 
-function appendUniqueSuffix(base: string, suffix: string): string {
-  if (!suffix) {
-    return base;
-  }
-  if (!base) {
-    return suffix;
-  }
-  if (base.endsWith(suffix)) {
-    return base;
-  }
-  const maxOverlap = Math.min(base.length, suffix.length);
-  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
-    if (base.slice(-overlap) === suffix.slice(0, overlap)) {
-      return base + suffix.slice(overlap);
-    }
-  }
-  return base + suffix;
-}
+type AssistantSegmentState = {
+  prefix: string;
+  segmentText: string;
+};
 
-function resolveMergedAssistantText(params: {
+function resolveMergedAssistantState(params: {
   previousText: string;
+  previousSegment?: AssistantSegmentState;
   nextText: string;
   nextDelta: string;
-}) {
+}): { mergedText: string; segment: AssistantSegmentState } {
   const { previousText, nextText, nextDelta } = params;
-  if (nextText && previousText) {
-    if (nextText.startsWith(previousText)) {
-      return nextText;
-    }
-    if (previousText.startsWith(nextText) && !nextDelta) {
-      return previousText;
-    }
+  const activeSegment =
+    params.previousSegment &&
+    params.previousSegment.prefix + params.previousSegment.segmentText === previousText
+      ? params.previousSegment
+      : { prefix: "", segmentText: previousText };
+
+  if (!previousText) {
+    const initial = nextText || nextDelta;
+    return {
+      mergedText: initial,
+      segment: { prefix: "", segmentText: initial },
+    };
   }
-  if (nextDelta) {
-    return appendUniqueSuffix(previousText, nextDelta);
-  }
+
+  const sealedByBoundary = Boolean(activeSegment.prefix && activeSegment.segmentText === "");
+  const isFreshSegmentStart = Boolean(nextText && nextDelta && nextDelta.endsWith(nextText));
+
   if (nextText) {
-    return nextText;
+    // Full monotonic snapshot covering the entire run buffer (unless a sealed post-tool
+    // segment explicitly starts fresh with delta === nextText and happens to share a prefix).
+    if (nextText.startsWith(previousText) && !(sealedByBoundary && isFreshSegmentStart)) {
+      return {
+        mergedText: nextText,
+        segment: { prefix: "", segmentText: nextText },
+      };
+    }
+
+    // Monotonic snapshot within the active post-tool segment.
+    if (
+      activeSegment.prefix &&
+      activeSegment.segmentText &&
+      nextText.startsWith(activeSegment.segmentText)
+    ) {
+      return {
+        mergedText: activeSegment.prefix + nextText,
+        segment: { prefix: activeSegment.prefix, segmentText: nextText },
+      };
+    }
+
+    // Stale/duplicate shorter snapshot without a delta.
+    if (
+      !nextDelta &&
+      !sealedByBoundary &&
+      (previousText.startsWith(nextText) ||
+        (activeSegment.segmentText && activeSegment.segmentText.startsWith(nextText)))
+    ) {
+      return {
+        mergedText: previousText,
+        segment: activeSegment,
+      };
+    }
+
+    // New post-tool segment starting fresh (nextText reset after message_start).
+    if (isFreshSegmentStart) {
+      const leadingSep = nextDelta.slice(0, nextDelta.length - nextText.length);
+      const prefix = previousText + leadingSep;
+      return {
+        mergedText: prefix + nextText,
+        segment: { prefix, segmentText: nextText },
+      };
+    }
+
+    if (sealedByBoundary) {
+      const prefix = previousText;
+      return {
+        mergedText: prefix + nextText,
+        segment: { prefix, segmentText: nextText },
+      };
+    }
+
+    // Non-prefix snapshot with an incremental delta: append delta verbatim without
+    // suffix-overlap stripping so repeated characters across token boundaries are never dropped.
+    if (nextDelta) {
+      const merged = previousText + nextDelta;
+      return {
+        mergedText: merged,
+        segment: { prefix: "", segmentText: merged },
+      };
+    }
+
+    if (activeSegment.prefix) {
+      return {
+        mergedText: activeSegment.prefix + nextText,
+        segment: { prefix: activeSegment.prefix, segmentText: nextText },
+      };
+    }
+
+    return {
+      mergedText: nextText,
+      segment: { prefix: "", segmentText: nextText },
+    };
   }
-  return previousText;
+
+  if (nextDelta) {
+    const segmentText = activeSegment.segmentText + nextDelta;
+    return {
+      mergedText: activeSegment.prefix + segmentText,
+      segment: { prefix: activeSegment.prefix, segmentText },
+    };
+  }
+
+  return {
+    mergedText: previousText,
+    segment: activeSegment,
+  };
 }
 
 export type ChatRunEntry = {
@@ -338,6 +415,8 @@ export function createAgentEventHandler({
   clearAgentRunContext,
   toolEventRecipients,
 }: AgentEventHandlerOptions) {
+  const assistantSegments = new Map<string, AssistantSegmentState>();
+
   const emitChatDelta = (
     sessionKey: string,
     clientRunId: string,
@@ -349,9 +428,17 @@ export function createAgentEventHandler({
     const cleanedText = stripInlineDirectiveTagsForDisplay(text).text;
     const cleanedDelta =
       typeof delta === "string" ? stripInlineDirectiveTagsForDisplay(delta).text : "";
+    if (chatRunState.buffers.size === 0 && assistantSegments.size > 0) {
+      assistantSegments.clear();
+    }
     const previousText = chatRunState.buffers.get(clientRunId) ?? "";
-    const mergedText = resolveMergedAssistantText({
+    const previousSegment = previousText ? assistantSegments.get(clientRunId) : undefined;
+    if (!previousText) {
+      assistantSegments.delete(clientRunId);
+    }
+    const { mergedText, segment } = resolveMergedAssistantState({
       previousText,
+      previousSegment,
       nextText: cleanedText,
       nextDelta: cleanedDelta,
     });
@@ -359,6 +446,7 @@ export function createAgentEventHandler({
       return;
     }
     chatRunState.buffers.set(clientRunId, mergedText);
+    assistantSegments.set(clientRunId, segment);
     if (isSilentReplyText(mergedText, SILENT_REPLY_TOKEN)) {
       return;
     }
@@ -466,6 +554,7 @@ export function createAgentEventHandler({
     flushBufferedChatDeltaIfNeeded(sessionKey, clientRunId, sourceRunId, seq);
     chatRunState.deltaLastBroadcastLen.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
+    assistantSegments.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
     if (jobState === "done" || jobState === "aborted") {
       const payload = {
@@ -571,6 +660,10 @@ export function createAgentEventHandler({
       // render complete pre-tool text above tool cards (not truncated by delta throttle).
       if (toolPhase === "start" && isControlUiVisible && sessionKey && !isAborted) {
         flushBufferedChatDeltaIfNeeded(sessionKey, clientRunId, evt.runId, evt.seq);
+        const preToolText = chatRunState.buffers.get(clientRunId);
+        if (preToolText) {
+          assistantSegments.set(clientRunId, { prefix: preToolText, segmentText: "" });
+        }
       }
       // Always broadcast tool events to registered WS recipients with
       // tool-events capability, regardless of verboseLevel. The verbose
@@ -590,6 +683,7 @@ export function createAgentEventHandler({
     if (lifecyclePhase === "start" && evt.data.retryAfterError === true) {
       // A new attempt produces its own answer. Never append it to a failed partial.
       chatRunState.buffers.delete(clientRunId);
+      assistantSegments.delete(clientRunId);
       chatRunState.deltaLastBroadcastLen.delete(clientRunId);
       chatRunState.deltaSentAt.delete(clientRunId);
     }
@@ -637,6 +731,7 @@ export function createAgentEventHandler({
         chatRunState.abortedRuns.delete(clientRunId);
         chatRunState.abortedRuns.delete(evt.runId);
         chatRunState.buffers.delete(clientRunId);
+        assistantSegments.delete(clientRunId);
         chatRunState.deltaSentAt.delete(clientRunId);
         if (chatLink) {
           chatRunState.registry.remove(evt.runId, clientRunId, sessionKey);
@@ -649,6 +744,8 @@ export function createAgentEventHandler({
       clearAgentRunContext(evt.runId);
       agentRunSeq.delete(evt.runId);
       agentRunSeq.delete(clientRunId);
+      assistantSegments.delete(evt.runId);
+      assistantSegments.delete(clientRunId);
     }
   };
 }

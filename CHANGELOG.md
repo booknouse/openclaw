@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.42
+
+### Gateway Streaming
+
+- Gateway/server-chat: replace `appendUniqueSuffix` overlap-trimming with per-run segment-aware assistant stream merging (`assistantSegments` sealed at tool-start boundaries and cleaned up on `lifecycle end/error` / empty buffers), fixing dropped consecutive repeated characters (e.g. `5400` -> `540`, `FC01334` -> `FC0134`, `TT` -> `T`, repeated stars/braces/fences) in post-tool WebSocket `chat` delta/final frames.
+
 ## 2026.3.13-cortex.41
 
 ### Compaction & UTF-16 Safety

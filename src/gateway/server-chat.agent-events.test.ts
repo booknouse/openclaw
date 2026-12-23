@@ -514,6 +514,182 @@ describe("agent event handler", () => {
     nowSpy.mockRestore();
   });
 
+  it("preserves repeated characters across token boundaries in post-tool segments", () => {
+    let now = 10_900;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { broadcast, chatRunState, handler } = createHarness();
+    chatRunState.registry.add("run-repeated-post-tool", {
+      sessionKey: "session-repeated-post-tool",
+      clientRunId: "client-repeated-post-tool",
+    });
+
+    // Pre-tool segment
+    handler({
+      runId: "run-repeated-post-tool",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "先核验数据。", delta: "先核验数据。" },
+    });
+
+    // Tool call separates assistant segments
+    handler({
+      runId: "run-repeated-post-tool",
+      seq: 2,
+      stream: "tool",
+      ts: Date.now(),
+      data: { phase: "start", name: "exec", toolCallId: "t-repeat-1" },
+    });
+
+    // Post-tool segment streaming tokens where adjacent tokens share boundary chars:
+    // "540" + "0", "FC013" + "34", "M12_TRAN_T" + "T_2026122" + "2", "⭐" x 5, "电" + "电流", "}}" + "```"
+    const deltas = [
+      "共540",
+      "0组，",
+      "FC013",
+      "34，",
+      "M12_TRAN_T",
+      "T_2026122",
+      "2，",
+      "⭐⭐",
+      "⭐",
+      "⭐⭐",
+      "，净充电",
+      "电流，}}",
+      "```\n",
+    ];
+    let segAccum = "";
+    let seq = 3;
+    for (const delta of deltas) {
+      segAccum += delta;
+      now += 200;
+      handler({
+        runId: "run-repeated-post-tool",
+        seq: seq++,
+        stream: "assistant",
+        ts: Date.now(),
+        data: { text: segAccum, delta },
+      });
+    }
+
+    // Third segment after another tool call, with repeated chars and same opening word
+    handler({
+      runId: "run-repeated-post-tool",
+      seq: seq++,
+      stream: "tool",
+      ts: Date.now(),
+      data: { phase: "start", name: "exec", toolCallId: "t-repeat-2" },
+    });
+    now += 200;
+    handler({
+      runId: "run-repeated-post-tool",
+      seq: seq++,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "先核验数据。486540", delta: "先核验数据。486540" },
+    });
+    now += 200;
+    handler({
+      runId: "run-repeated-post-tool",
+      seq: seq++,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "先核验数据。4865400个", delta: "0个" },
+    });
+
+    emitLifecycleEnd(handler, "run-repeated-post-tool", seq);
+
+    const finals = chatBroadcastCalls(broadcast).filter(
+      ([, payload]) => (payload as { state?: string }).state === "final",
+    );
+    expect(finals).toHaveLength(1);
+    const finalText = (
+      finals[0]?.[1] as { message?: { content?: Array<{ text?: string }> } } | undefined
+    )?.message?.content?.[0]?.text;
+    expect(finalText).toBe(
+      "先核验数据。共5400组，FC01334，M12_TRAN_TT_20261222，⭐⭐⭐⭐⭐，净充电电流，}}```\n先核验数据。4865400个",
+    );
+    nowSpy.mockRestore();
+  });
+
+  it("preserves split closing code fences and repeated technical tokens after tool calls", () => {
+    let now = 10_950;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { broadcast, chatRunState, handler } = createHarness();
+    chatRunState.registry.add("run-fence-post-tool", {
+      sessionKey: "session-fence-post-tool",
+      clientRunId: "client-fence-post-tool",
+    });
+
+    handler({
+      runId: "run-fence-post-tool",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "先查网表和波形。", delta: "先查网表和波形。" },
+    });
+    handler({
+      runId: "run-fence-post-tool",
+      seq: 2,
+      stream: "tool",
+      ts: Date.now(),
+      data: { phase: "start", name: "remote_run", toolCallId: "t-fence-1" },
+    });
+
+    const deltas = [
+      "\n```text\n",
+      "tb_202612",
+      "2",
+      "3_1752\n",
+      "FF",
+      "FE 555",
+      "5 AA",
+      "AA AL",
+      "LODD 4.667",
+      "7\n",
+      "``",
+      "`\n",
+      "结论完成。",
+    ];
+    let segAccum = "";
+    let seq = 3;
+    for (const delta of deltas) {
+      segAccum += delta;
+      now += 200;
+      handler({
+        runId: "run-fence-post-tool",
+        seq: seq++,
+        stream: "assistant",
+        ts: Date.now(),
+        data: { text: segAccum, delta },
+      });
+    }
+
+    // Post-tool replace revision (empty delta) must keep the pre-tool prefix intact.
+    now += 200;
+    handler({
+      runId: "run-fence-post-tool",
+      seq: seq++,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: `${segAccum.slice(0, -1)}！`, delta: "" },
+    });
+
+    emitLifecycleEnd(handler, "run-fence-post-tool", seq);
+
+    const finals = chatBroadcastCalls(broadcast).filter(
+      ([, payload]) => (payload as { state?: string }).state === "final",
+    );
+    expect(finals).toHaveLength(1);
+    const finalText = (
+      finals[0]?.[1] as { message?: { content?: Array<{ text?: string }> } } | undefined
+    )?.message?.content?.[0]?.text;
+    expect(finalText).toBe(
+      "先查网表和波形。\n```text\ntb_20261223_1752\nFFFE 5555 AAAA ALLODD 4.6677\n```\n结论完成！",
+    );
+    nowSpy.mockRestore();
+  });
+
   it("does not flush an extra delta when the latest text already broadcast", () => {
     let now = 11_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
