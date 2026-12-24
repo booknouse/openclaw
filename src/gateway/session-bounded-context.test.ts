@@ -98,4 +98,16 @@ describe("bounded active context and recent history", () => {
     expect(JSON.stringify(result.messages)).toContain("short request 0");
     expect(JSON.stringify(result.messages)).toContain("target 50, threshold 35");
   });
+
+  it("allows up to six concurrent bounded recent history tail reads without returning busy", async () => {
+    user("recent request");
+    answer("recent reply");
+    const file = manager.getSessionFile()!;
+    const sessionId = manager.getSessionId();
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => readBoundedRecentHistory(file, sessionId, 4)),
+    );
+    expect(results.every((item) => item.historyRead.complete)).toBe(true);
+    expect(results.every((item) => item.messages.length === 2)).toBe(true);
+  });
 });

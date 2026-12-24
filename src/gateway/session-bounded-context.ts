@@ -8,7 +8,10 @@ import { scanSessionHistory } from "./session-history-scan.js";
 const MAX_CONTEXT_BYTES = TRANSCRIPT_HARD_BYTES;
 const MAX_CONTEXT_ENTRIES = 50_000;
 const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
-let reading = 0;
+const MAX_CONCURRENT_CONTEXT_READS = 2;
+const MAX_CONCURRENT_RECENT_HISTORY_READS = 6;
+let readingContext = 0;
+let readingRecentHistory = 0;
 
 /** Retain only the latest committed compaction and its effective tail, never the full log. */
 export async function readBoundedSessionContext(
@@ -16,7 +19,7 @@ export async function readBoundedSessionContext(
   sessionId: string,
   includeAncestors = false,
 ) {
-  if (reading >= 2) {
+  if (readingContext >= MAX_CONCURRENT_CONTEXT_READS) {
     return {
       complete: false,
       reason: "busy",
@@ -25,7 +28,7 @@ export async function readBoundedSessionContext(
       ancestorsComplete: false,
     };
   }
-  reading++;
+  readingContext++;
   try {
     const reverse: SessionEntry[] = [];
     let bytes = 0;
@@ -82,16 +85,16 @@ export async function readBoundedSessionContext(
       scan,
     };
   } finally {
-    reading--;
+    readingContext--;
   }
 }
 
 /** Ordinary chat history is a bounded tail read too, including old-format display-only logs. */
 export async function readBoundedRecentHistory(file: string, sessionId: string, limit: number) {
-  if (reading >= 2) {
+  if (readingRecentHistory >= MAX_CONCURRENT_RECENT_HISTORY_READS) {
     return { messages: [], historyRead: { complete: false, reason: "busy" } };
   }
-  reading++;
+  readingRecentHistory++;
   try {
     const messages: unknown[] = [];
     let bytes = 0;
@@ -128,6 +131,6 @@ export async function readBoundedRecentHistory(file: string, sessionId: string, 
       },
     };
   } finally {
-    reading--;
+    readingRecentHistory--;
   }
 }

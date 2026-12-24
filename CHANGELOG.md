@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.43
+
+### Gateway History Concurrency
+
+- Gateway/session-bounded-context: decouple lightweight bounded recent-history tail reads (`readBoundedRecentHistory`, concurrency limit raised to `6`) from heavy session context handoff reads (`readBoundedSessionContext`, kept at `2`) so concurrent multi-user `chat.history` calibrations do not falsely fail with `reason=busy`.
+
 ## 2026.3.13-cortex.42
 
 ### Gateway Streaming
