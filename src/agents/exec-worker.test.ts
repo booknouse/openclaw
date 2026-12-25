@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SessionAccessPolicy } from "../config/sessions/types.js";
-import { resolveBwrapBinary, resolveBwrapSandboxSpec } from "./access-policy.js";
+import {
+  buildBwrapExecArgs,
+  resolveBwrapBinary,
+  resolveBwrapSandboxSpec,
+} from "./access-policy.js";
 import { runExecProcess, sanitizeHostBaseEnv } from "./bash-tools.exec-runtime.js";
 import {
   probeExecWorkerAvailability,
@@ -22,8 +26,64 @@ import { startExecWorkerServer, type ExecWorkerServerHandle } from "./exec-worke
 
 const tempDirs: string[] = [];
 const workers: ExecWorkerServerHandle[] = [];
+const spawnedMarkerTokens: string[] = [];
 const originalSocketEnv = process.env.OPENCLAW_EXEC_WORKER_SOCKET;
 const originalVenvModeEnv = process.env.OPENCLAW_EXEC_WORKER_VENV_MODE;
+
+function findLivePidsByCmdlineToken(token: string): number[] {
+  if (process.platform !== "linux") {
+    return [];
+  }
+  const matches: number[] = [];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return matches;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) {
+      continue;
+    }
+    const pid = Number.parseInt(name, 10);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+      continue;
+    }
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      const state =
+        closeParen >= 0
+          ? stat
+              .slice(closeParen + 1)
+              .trim()
+              .split(/\s+/)[0]
+          : "";
+      if (state === "Z") {
+        continue;
+      }
+      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (cmdline.includes(token)) {
+        matches.push(pid);
+      }
+    } catch {
+      // Process exited during scan.
+    }
+  }
+  return matches;
+}
+
+async function waitForTokenGone(token: string, timeoutMs = 2_000): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pids = findLivePidsByCmdlineToken(token);
+    if (pids.length === 0) {
+      return [];
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return findLivePidsByCmdlineToken(token);
+}
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -46,6 +106,15 @@ afterEach(async () => {
 
   for (const handle of workers.splice(0)) {
     await handle.close();
+  }
+  for (const token of spawnedMarkerTokens.splice(0)) {
+    for (const pid of findLivePidsByCmdlineToken(token)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
   }
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -185,6 +254,42 @@ describe("exec-worker protocol & environment sanitization", () => {
     parser.push(Buffer.from(`${"a".repeat(200)}\n`, "utf8"));
     expect(errors).toHaveLength(1);
     expect(errors[0]?.message).toMatch(/maximum size/);
+  });
+
+  it("includes --unshare-pid and --info-fd in buildBwrapExecArgs only when requested", () => {
+    const root = makeTempDir("openclaw-bwrap-args-");
+    const ws = path.join(root, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const spec = {
+      bwrapBinary: "/usr/bin/bwrap",
+      rwRoots: [ws],
+      roRoots: [],
+      denyWriteNames: [],
+      extraRoBinds: [],
+    };
+
+    const withBoth = buildBwrapExecArgs({
+      spec,
+      workdir: ws,
+      shellArgv: ["/bin/sh", "-c", "echo ok"],
+      unsharePid: true,
+      infoFd: 3,
+    });
+    expect(withBoth).toContain("--die-with-parent");
+    expect(withBoth).toContain("--unshare-pid");
+    const infoIdx = withBoth.indexOf("--info-fd");
+    expect(infoIdx).toBeGreaterThan(-1);
+    expect(withBoth[infoIdx + 1]).toBe("3");
+
+    const withoutBoth = buildBwrapExecArgs({
+      spec,
+      workdir: ws,
+      shellArgv: ["/bin/sh", "-c", "echo ok"],
+      unsharePid: false,
+    });
+    expect(withoutBoth).toContain("--die-with-parent");
+    expect(withoutBoth).not.toContain("--unshare-pid");
+    expect(withoutBoth).not.toContain("--info-fd");
   });
 });
 
@@ -714,5 +819,277 @@ describe.skipIf(!resolveBwrapBinary())("exec-worker real UDS + Linux bwrap integ
     expect(bobOut.status).toBe("completed");
     expect(bobOut.aggregated).toContain(`BOB_MPL=${path.join(bobWs, ".cache", "matplotlib")}`);
     expect(bobOut.aggregated).toContain("ISOLATED_OK");
+  });
+
+  it("reaps escaped setsid() orphans on normal exit and prevents stdout pipe-hold hangs", async () => {
+    const root = makeTempDir("openclaw-worker-orphan-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+
+    const spec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [aliceWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    // Case 1: detached setsid() orphan with closed stdio (mimics Chromium/kaleido escape)
+    const tokenClosed = `oc_orphan_closed_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    spawnedMarkerTokens.push(tokenClosed);
+    const readyFile1 = path.join(aliceWs, "ready1");
+    const run1 = await runExecProcess({
+      command: `setsid /bin/sh -c 'touch "${readyFile1}"; sleep 120' "${tokenClosed}" </dev/null >/dev/null 2>&1 & for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f "${readyFile1}" && break; sleep 0.05; done; echo CLOSED_STDIO_DONE`,
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+    const out1 = await run1.promise;
+    expect(out1.status).toBe("completed");
+    expect(out1.exitCode).toBe(0);
+    expect(out1.aggregated).toContain("CLOSED_STDIO_DONE");
+    expect(fs.existsSync(readyFile1)).toBe(true);
+    expect(await waitForTokenGone(tokenClosed)).toEqual([]);
+    expect(worker.activeCount()).toBe(0);
+
+    // Case 2: detached setsid() child holding inherited stdout/stderr pipe open
+    // Without post-exit survivor cleanup, `close` would hang for 120s until timeout.
+    const tokenPipe = `oc_orphan_pipe_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    spawnedMarkerTokens.push(tokenPipe);
+    const readyFile2 = path.join(aliceWs, "ready2");
+    const t0 = Date.now();
+    const run2 = await runExecProcess({
+      command: `setsid /bin/sh -c 'touch "${readyFile2}"; sleep 120' "${tokenPipe}" & for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f "${readyFile2}" && break; sleep 0.05; done; echo PIPE_HOLD_DONE`,
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+    const out2 = await run2.promise;
+    expect(Date.now() - t0).toBeLessThan(8_000);
+    expect(out2.status).toBe("completed");
+    expect(out2.exitCode).toBe(0);
+    expect(out2.aggregated).toContain("PIPE_HOLD_DONE");
+    expect(fs.existsSync(readyFile2)).toBe(true);
+    expect(await waitForTokenGone(tokenPipe)).toEqual([]);
+    expect(worker.activeCount()).toBe(0);
+  });
+
+  it("kills setsid() children on cancel and does not disturb concurrent exec sandboxes", async () => {
+    const root = makeTempDir("openclaw-worker-concurrent-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const bobWs = path.join(root, "bob_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+    fs.mkdirSync(bobWs, { recursive: true });
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      maxConcurrent: 4,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+
+    const aliceSpec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [aliceWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+    const bobSpec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "bob",
+        role: "user",
+        fs: { rwRoots: [bobWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    // Start Bob's long-ish clean job concurrently
+    const bobRun = await runExecProcess({
+      command: "sleep 0.8; echo BOB_STILL_ALIVE",
+      workdir: bobWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: bobSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+
+    // Alice starts a setsid() orphan and gets cancelled; only Alice's sandbox must be killed
+    const tokenCancel = `oc_orphan_cancel_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    spawnedMarkerTokens.push(tokenCancel);
+    const readyCancel = path.join(aliceWs, "ready_cancel");
+    const aliceRun = await runExecProcess({
+      command: `setsid /bin/sh -c 'touch "${readyCancel}"; sleep 120' "${tokenCancel}" </dev/null >/dev/null 2>&1 & sleep 30`,
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: aliceSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 30,
+    });
+
+    const waitDeadline = Date.now() + 3_000;
+    while (!fs.existsSync(readyCancel) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(fs.existsSync(readyCancel)).toBe(true);
+
+    aliceRun.kill();
+    const aliceOut = await aliceRun.promise;
+    expect(aliceOut.status).toBe("failed");
+    expect(await waitForTokenGone(tokenCancel)).toEqual([]);
+
+    // Bob's concurrent sandbox must have finished untouched
+    const bobOut = await bobRun.promise;
+    expect(bobOut.status).toBe("completed");
+    expect(bobOut.exitCode).toBe(0);
+    expect(bobOut.aggregated).toContain("BOB_STILL_ALIVE");
+
+    // Immediately launch another run after Alice's cancel so the kernel recycles
+    // Alice's freed mount-namespace inode; verify no stale cancel timer kills it.
+    const reuseRun = await runExecProcess({
+      command: "sleep 0.7; echo NS_REUSE_SAFE",
+      workdir: bobWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: bobSpec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+    const reuseOut = await reuseRun.promise;
+    expect(reuseOut.status).toBe("completed");
+    expect(reuseOut.exitCode).toBe(0);
+    expect(reuseOut.aggregated).toContain("NS_REUSE_SAFE");
+    expect(worker.activeCount()).toBe(0);
+  });
+
+  it("reports PID telemetry in pong and fails fast before spawning when PID capacity is exhausted", async () => {
+    const root = makeTempDir("openclaw-worker-pidguard-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+
+    let simulatedUsage = { current: 495, max: 512 as number | null };
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      minFreePids: 32,
+      readCgroupPids: () => simulatedUsage,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+
+    const queryPong = () =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const sock = net.createConnection({ path: sockPath });
+        let buf = "";
+        sock.once("connect", () => sock.write(encodeWorkerFrame({ type: "ping" })));
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+        });
+        sock.once("end", () => {
+          try {
+            resolve(JSON.parse(buf.trim()) as Record<string, unknown>);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        sock.once("error", reject);
+      });
+
+    const overloadedPong = await queryPong();
+    expect(overloadedPong.ok).toBe(true);
+    expect(overloadedPong.bwrapAvailable).toBe(true);
+    expect(overloadedPong.pidsCurrent).toBe(495);
+    expect(overloadedPong.pidsMax).toBe(512);
+    expect(overloadedPong.pidsOverloaded).toBe(true);
+    expect(overloadedPong.activeCount).toBe(0);
+
+    const spec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [aliceWs], roRoots: [] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    await expect(
+      runExecProcess({
+        command: "echo SHOULD_NOT_SPAWN",
+        workdir: aliceWs,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        bwrapSandbox: spec,
+        usePty: false,
+        warnings: [],
+        maxOutput: 65536,
+        pendingMaxOutput: 16384,
+        notifyOnExit: false,
+        timeoutSec: 10,
+      }),
+    ).rejects.toThrow(/PID capacity exhausted/i);
+
+    // Once PID usage recovers, pong reflects healthy headroom and exec runs normally
+    simulatedUsage = { current: 120, max: 512 };
+    const healthyPong = await queryPong();
+    expect(healthyPong.pidsOverloaded).toBe(false);
+
+    const okRun = await runExecProcess({
+      command: "echo RECOVERED_OK",
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 10,
+    });
+    const okOut = await okRun.promise;
+    expect(okOut.status).toBe("completed");
+    expect(okOut.aggregated).toContain("RECOVERED_OK");
   });
 });

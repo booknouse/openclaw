@@ -17,6 +17,7 @@ export type BwrapSandboxSpec = {
 const SYSTEM_TOP_LEVEL_ENTRIES = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
 
 let cachedBwrapPath: string | null | undefined = undefined;
+const cachedPidNamespaceSupport = new Map<string, boolean>();
 
 export function resolveBwrapBinary(): string | null {
   if (cachedBwrapPath !== undefined) {
@@ -46,6 +47,41 @@ export function resolveBwrapBinary(): string | null {
 
 export function resetBwrapBinaryCacheForTest(): void {
   cachedBwrapPath = undefined;
+  cachedPidNamespaceSupport.clear();
+}
+
+/**
+ * Probe whether `bwrap --unshare-pid --proc /proc` can mount a fresh procfs in
+ * the current environment. Inside standard containers with masked `/proc/*`
+ * overmounts, Linux `fs_fully_visible()` rejects unprivileged fresh procfs mounts
+ * with EPERM unless the container unmasks system paths. Probing lets us enable
+ * kernel PID namespace isolation whenever supported without breaking masked
+ * container runtimes.
+ */
+export function resolveBwrapPidNamespaceSupport(bwrapBinary?: string | null): boolean {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  const resolved = bwrapBinary?.trim() || resolveBwrapBinary();
+  if (!resolved) {
+    return false;
+  }
+  const cached = cachedPidNamespaceSupport.get(resolved);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const probeArgs: string[] = ["--die-with-parent", "--unshare-pid"];
+  for (const entry of SYSTEM_TOP_LEVEL_ENTRIES) {
+    appendSystemPathBind(probeArgs, entry);
+  }
+  probeArgs.push("--proc", "/proc", "--", "/bin/true");
+  const probe = spawnSync(resolved, probeArgs, {
+    stdio: "ignore",
+    timeout: 2000,
+  });
+  const supported = probe.status === 0;
+  cachedPidNamespaceSupport.set(resolved, supported);
+  return supported;
 }
 
 function resolveRealPathAllowMissing(targetPath: string): string {
@@ -123,9 +159,19 @@ export function buildBwrapExecArgs(params: {
   spec: BwrapSandboxSpec;
   workdir: string;
   shellArgv: string[];
+  unsharePid?: boolean;
+  infoFd?: number;
 }): string[] {
   const resolvedWorkdir = assertBwrapWorkdirAllowed(params.workdir, params.spec);
   const args: string[] = ["--die-with-parent"];
+  const enableUnsharePid =
+    params.unsharePid ?? resolveBwrapPidNamespaceSupport(params.spec.bwrapBinary);
+  if (enableUnsharePid) {
+    args.push("--unshare-pid");
+  }
+  if (typeof params.infoFd === "number" && Number.isInteger(params.infoFd) && params.infoFd >= 3) {
+    args.push("--info-fd", String(params.infoFd));
+  }
 
   for (const entry of SYSTEM_TOP_LEVEL_ENTRIES) {
     appendSystemPathBind(args, entry);

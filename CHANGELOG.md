@@ -2,6 +2,14 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.44
+
+### Exec Worker Process Isolation & PID Guard
+
+- Agents/bwrap-sandbox: add cached `resolveBwrapPidNamespaceSupport()` startup probe and optional `unsharePid` / `infoFd` parameters in `buildBwrapExecArgs()` so `bwrap --unshare-pid` is enabled automatically when fresh `/proc` mounts are permitted and degrades cleanly inside containers with masked `/proc` overmounts.
+- Agents/exec-worker: spawn `bwrap` with `--info-fd 3` to capture each sandbox's unique `mnt-namespace` and `child-pid` synchronously, reap escaped descendants (including `setsid()` / Chromium orphans and processes holding inherited stdout/stderr pipes) across `exit`/`close`/`error`/`cancel`/`server.close` while cancelling stale hard-kill timers and excluding active sibling sandboxes against kernel namespace inode reuse.
+- Agents/exec-worker: add cgroup v2 PID capacity telemetry (`activeCount`, `pidNamespaceIsolated`, `pidsCurrent`, `pidsMax`, `pidsOverloaded`) to `pong` responses and fail-fast admission control (`minFreePids`, default `32`) before spawning new sandboxed commands when worker PID headroom is exhausted.
+
 ## 2026.3.13-cortex.43
 
 ### Gateway History Concurrency

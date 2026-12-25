@@ -119,6 +119,11 @@ export type ExecWorkerPongResponse = {
   version: number;
   bwrapAvailable: boolean;
   pid: number;
+  activeCount?: number;
+  pidNamespaceIsolated?: boolean;
+  pidsCurrent?: number;
+  pidsMax?: number | null;
+  pidsOverloaded?: boolean;
 };
 
 export type ExecWorkerStartedResponse = {
