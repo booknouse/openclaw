@@ -10,6 +10,7 @@ import {
   resolveBwrapSandboxSpec,
 } from "./access-policy.js";
 import { runExecProcess, sanitizeHostBaseEnv } from "./bash-tools.exec-runtime.js";
+import { sanitizeTrustedNodePath } from "./bwrap-sandbox.js";
 import {
   probeExecWorkerAvailability,
   resetExecWorkerProbeCacheForTest,
@@ -29,6 +30,7 @@ const workers: ExecWorkerServerHandle[] = [];
 const spawnedMarkerTokens: string[] = [];
 const originalSocketEnv = process.env.OPENCLAW_EXEC_WORKER_SOCKET;
 const originalVenvModeEnv = process.env.OPENCLAW_EXEC_WORKER_VENV_MODE;
+const originalNodePathEnv = process.env.NODE_PATH;
 
 function findLivePidsByCmdlineToken(token: string): number[] {
   if (process.platform !== "linux") {
@@ -102,6 +104,11 @@ afterEach(async () => {
   } else {
     process.env.OPENCLAW_EXEC_WORKER_VENV_MODE = originalVenvModeEnv;
   }
+  if (originalNodePathEnv === undefined) {
+    delete process.env.NODE_PATH;
+  } else {
+    process.env.NODE_PATH = originalNodePathEnv;
+  }
   resetExecWorkerProbeCacheForTest();
 
   for (const handle of workers.splice(0)) {
@@ -138,12 +145,14 @@ describe("exec-worker protocol & environment sanitization", () => {
         MINIO_SECRET_KEY: "minio-secret",
         PGPASSWORD: "pg-secret",
         LD_PRELOAD: "/tmp/evil.so",
+        NODE_PATH: "/tmp/gateway-hijack",
         UNLISTED_GATEWAY_VAR: "do-not-forward",
       },
       explicitEnv: {
         USER_REPORT_DATE: "2026-12-08",
         PATH: "/tmp/hijack",
         LD_PRELOAD: "/tmp/evil2.so",
+        NODE_PATH: "/tmp/explicit-hijack",
         OPENCLAW_CONFIG_PATH: "/tmp/override.json",
       },
     });
@@ -165,7 +174,14 @@ describe("exec-worker protocol & environment sanitization", () => {
     expect(clean.MINIO_SECRET_KEY).toBeUndefined();
     expect(clean.PGPASSWORD).toBeUndefined();
     expect(clean.LD_PRELOAD).toBeUndefined();
+    expect(clean.NODE_PATH).toBeUndefined();
     expect(clean.UNLISTED_GATEWAY_VAR).toBeUndefined();
+
+    expect(
+      sanitizeTrustedNodePath(
+        ".::relative/dir:/opt/tools/node_modules:/opt/bad/../escape:/usr/local/lib/node_modules:/opt/tools/node_modules",
+      ),
+    ).toEqual(["/opt/tools/node_modules", "/usr/local/lib/node_modules"]);
   });
 
   it("validates exec requests fail-closed", () => {
@@ -1091,5 +1107,70 @@ describe.skipIf(!resolveBwrapBinary())("exec-worker real UDS + Linux bwrap integ
     const okOut = await okRun.promise;
     expect(okOut.status).toBe("completed");
     expect(okOut.aggregated).toContain("RECOVERED_OK");
+  });
+
+  it("auto-exposes shared read-only .venv/node_tools via NODE_PATH for require('jsdom') while blocking request overrides", async () => {
+    const root = makeTempDir("openclaw-worker-nodepath-");
+    const aliceWs = path.join(root, "alice_workspace");
+    const sharedJsdomDir = path.join(root, ".venv", "node_tools", "node_modules", "jsdom");
+    const hijackJsdomDir = path.join(aliceWs, "hijack_mods", "jsdom");
+    const sockPath = path.join(root, "worker.sock");
+    fs.mkdirSync(aliceWs, { recursive: true });
+    fs.mkdirSync(sharedJsdomDir, { recursive: true });
+    fs.mkdirSync(hijackJsdomDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(sharedJsdomDir, "index.js"),
+      'module.exports = { source: "SHARED_RO_JSDOM_OK" };\n',
+    );
+    fs.writeFileSync(
+      path.join(hijackJsdomDir, "index.js"),
+      'module.exports = { source: "HIJACKED_SHOULD_NOT_LOAD" };\n',
+    );
+
+    // Worker operator env includes a dirty relative segment that must be stripped
+    process.env.NODE_PATH = `.:/nonexistent/rel/../bad:${path.join(root, ".venv", "node_tools", "node_modules")}`;
+
+    const worker = await startExecWorkerServer({
+      socketPath: sockPath,
+      venvMode: "ro",
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    workers.push(worker);
+    process.env.OPENCLAW_EXEC_WORKER_SOCKET = sockPath;
+
+    const nodeBinDir = path.dirname(process.execPath);
+    const spec = resolveBwrapSandboxSpec({
+      policy: {
+        version: 1,
+        actor: "alice",
+        role: "user",
+        fs: { rwRoots: [aliceWs], roRoots: [nodeBinDir] },
+        exec: { sandbox: "bwrap" },
+      },
+      workspaceBaseDir: root,
+    })!;
+
+    const run = await runExecProcess({
+      command: `${JSON.stringify(process.execPath)} -e 'console.log("MOD=" + require("jsdom").source); console.log("NP=" + (process.env.NODE_PATH || ""));'`,
+      workdir: aliceWs,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      explicitEnv: { NODE_PATH: path.join(aliceWs, "hijack_mods") },
+      bwrapSandbox: spec,
+      usePty: false,
+      warnings: [],
+      maxOutput: 65536,
+      pendingMaxOutput: 16384,
+      notifyOnExit: false,
+      timeoutSec: 15,
+    });
+    const out = await run.promise;
+
+    expect(out.status).toBe("completed");
+    expect(out.exitCode).toBe(0);
+    expect(out.aggregated).toContain("MOD=SHARED_RO_JSDOM_OK");
+    expect(out.aggregated).not.toContain("HIJACKED_SHOULD_NOT_LOAD");
+    expect(out.aggregated).not.toContain(path.join(aliceWs, "hijack_mods"));
+    expect(out.aggregated).not.toMatch(/NP=.*(^|:)\.(:|$)/);
   });
 });

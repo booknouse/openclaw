@@ -11,6 +11,7 @@ import {
   buildBwrapExecArgs,
   resolveBwrapBinary,
   resolveBwrapPidNamespaceSupport,
+  sanitizeTrustedNodePath,
   type BwrapSandboxSpec,
 } from "./bwrap-sandbox.js";
 import {
@@ -552,6 +553,14 @@ function buildWorkerChildEnv(
     ) {
       merged[key] = value;
     }
+  }
+
+  // Allow operator-configured NODE_PATH from the worker container environment (never from
+  // requestEnv, which stays blocked by isDangerousHostEnvVarName above) so shared read-only
+  // sandbox tools (e.g. jsdom) resolve cleanly via require().
+  const trustedNodePath = sanitizeTrustedNodePath(workerBaseEnv.NODE_PATH);
+  if (trustedNodePath.length > 0) {
+    merged.NODE_PATH = trustedNodePath.join(path.delimiter);
   }
 
   for (const [key, value] of Object.entries(requestEnv)) {

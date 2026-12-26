@@ -344,29 +344,99 @@ export function resolveBwrapTenantCacheDir(
   return undefined;
 }
 
+export function sanitizeTrustedNodePath(raw?: string): string[] {
+  if (!raw?.trim()) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const segment of raw.split(path.delimiter)) {
+    const trimmed = segment.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) {
+      continue;
+    }
+    if (trimmed.includes("\0") || trimmed.includes("\r") || trimmed.includes("\n")) {
+      continue;
+    }
+    if (trimmed.split(/[\\/]+/).includes("..")) {
+      continue;
+    }
+    const resolved = path.resolve(trimmed);
+    if (!out.includes(resolved)) {
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export function resolveBwrapSharedNodePath(
+  spec: Pick<BwrapSandboxSpec, "workspaceBaseDir" | "stateDir">,
+  trustedOperatorNodePath?: string,
+): string | undefined {
+  const entries = sanitizeTrustedNodePath(trustedOperatorNodePath);
+  const addExistingDir = (candidate: string) => {
+    const resolved = path.resolve(candidate);
+    if (entries.includes(resolved)) {
+      return;
+    }
+    try {
+      if (fs.statSync(resolved).isDirectory()) {
+        entries.push(resolved);
+      }
+    } catch {
+      // Directory absent on this host; skip.
+    }
+  };
+
+  const homeDir = (process.env.HOME?.trim() || os.homedir() || "").trim();
+  const baseDirCandidates: string[] = [];
+  for (const rawBase of [
+    spec.workspaceBaseDir,
+    spec.stateDir,
+    homeDir && path.isAbsolute(homeDir) ? path.join(path.resolve(homeDir), ".openclaw") : undefined,
+  ]) {
+    if (!rawBase?.trim()) {
+      continue;
+    }
+    const resolvedBase = path.resolve(rawBase.trim());
+    if (!baseDirCandidates.includes(resolvedBase)) {
+      baseDirCandidates.push(resolvedBase);
+    }
+  }
+  for (const baseDir of baseDirCandidates) {
+    addExistingDir(path.join(baseDir, ".venv", "node_tools", "node_modules"));
+  }
+  addExistingDir("/usr/local/lib/node_modules");
+
+  return entries.length > 0 ? entries.join(path.delimiter) : undefined;
+}
+
 export function applyBwrapSandboxCacheEnv(
   env: Record<string, string>,
-  spec: Pick<BwrapSandboxSpec, "rwRoots">,
+  spec: Pick<BwrapSandboxSpec, "rwRoots" | "workspaceBaseDir" | "stateDir">,
 ): Record<string, string> {
   const cacheDir = resolveBwrapTenantCacheDir(spec);
-  if (!cacheDir) {
-    return env;
-  }
-  const mplDir = path.join(cacheDir, "matplotlib");
-  if (!env.XDG_CACHE_HOME?.trim()) {
-    env.XDG_CACHE_HOME = cacheDir;
-  }
-  if (!env.MPLCONFIGDIR?.trim()) {
-    env.MPLCONFIGDIR = mplDir;
-  }
-  // Best-effort pre-create when the tenant root exists so matplotlib never warns on missing dir.
-  const tenantRoot = path.dirname(cacheDir);
-  if (fs.existsSync(tenantRoot)) {
-    try {
-      fs.mkdirSync(mplDir, { recursive: true });
-    } catch {
-      // Fall back to runtime creation inside the sandbox.
+  if (cacheDir) {
+    const mplDir = path.join(cacheDir, "matplotlib");
+    if (!env.XDG_CACHE_HOME?.trim()) {
+      env.XDG_CACHE_HOME = cacheDir;
     }
+    if (!env.MPLCONFIGDIR?.trim()) {
+      env.MPLCONFIGDIR = mplDir;
+    }
+    // Best-effort pre-create when the tenant root exists so matplotlib never warns on missing dir.
+    const tenantRoot = path.dirname(cacheDir);
+    if (fs.existsSync(tenantRoot)) {
+      try {
+        fs.mkdirSync(mplDir, { recursive: true });
+      } catch {
+        // Fall back to runtime creation inside the sandbox.
+      }
+    }
+  }
+
+  const sharedNodePath = resolveBwrapSharedNodePath(spec, env.NODE_PATH);
+  if (sharedNodePath) {
+    env.NODE_PATH = sharedNodePath;
   }
   return env;
 }

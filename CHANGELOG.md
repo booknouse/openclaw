@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.45
+
+### Exec Worker Shared Node Module Resolution
+
+- Agents/bwrap-sandbox & exec-worker: add `sanitizeTrustedNodePath()` and `resolveBwrapSharedNodePath()` to auto-expose trusted read-only Node module directories (`<workspaceBaseDir>/.venv/node_tools/node_modules`, `/usr/local/lib/node_modules`, plus sanitized absolute paths from operator `workerBaseEnv.NODE_PATH`) via `NODE_PATH` inside bwrap sandboxes so scripts can `require("jsdom")` cleanly without touching `pnpm-lock.yaml`, while keeping untrusted request/agent `NODE_PATH` overrides strictly blocked by `host-env-security-policy.json`.
+
 ## 2026.3.13-cortex.44
 
 ### Exec Worker Process Isolation & PID Guard
