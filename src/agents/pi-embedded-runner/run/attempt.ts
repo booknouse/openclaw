@@ -1519,9 +1519,11 @@ export async function runEmbeddedAttempt(
     // Track sessions_yield tool invocation (callback pattern, like clientToolCallDetected)
     let yieldDetected = false;
     let yieldMessage: string | null = null;
+    const unconsumedSteeredMessagesOnYield: string[] = [];
     // Late-binding reference so onYield can abort the session (declared after tool creation)
     let abortSessionForYield: (() => void) | null = null;
     let queueYieldInterruptForSession: (() => void) | null = null;
+    let captureUnconsumedSteeringForYield: (() => void) | null = null;
     let yieldAbortSettled: Promise<void> | null = null;
     // Check if the model supports native image input
     const modelHasVision = params.model.input?.includes("image") ?? false;
@@ -1581,6 +1583,7 @@ export async function runEmbeddedAttempt(
           onYield: (message) => {
             yieldDetected = true;
             yieldMessage = message;
+            captureUnconsumedSteeringForYield?.();
             queueYieldInterruptForSession?.();
             runAbortController.abort("sessions_yield");
             abortSessionForYield?.();
@@ -1965,6 +1968,17 @@ export async function runEmbeddedAttempt(
       };
       queueYieldInterruptForSession = () => {
         queueSessionsYieldInterruptMessage(activeSession);
+      };
+      captureUnconsumedSteeringForYield = () => {
+        if (typeof activeSession.getSteeringMessages === "function") {
+          const pending = activeSession
+            .getSteeringMessages()
+            .filter((text): text is string => typeof text === "string" && text.trim().length > 0);
+          if (pending.length > 0) {
+            unconsumedSteeredMessagesOnYield.push(...pending);
+          }
+        }
+        activeSession.agent.clearSteeringQueue?.();
       };
       const toolResultGuardCacheKey = params.sessionId?.trim()
         ? `${params.sessionFile ?? ""}\0${params.sessionId.trim()}`
@@ -2517,7 +2531,7 @@ export async function runEmbeddedAttempt(
         queueMessage: async (text: string) => {
           await activeSession.steer(text);
         },
-        isStreaming: () => activeSession.isStreaming,
+        isStreaming: () => activeSession.isStreaming && !yieldDetected && !aborted,
         isCompacting: () => subscription.isCompacting(),
         abort: abortRun,
       };
@@ -2856,6 +2870,17 @@ export async function runEmbeddedAttempt(
               // eslint-disable-next-line @typescript-eslint/await-thenable -- abort() returns Promise<void> per AgentSession.d.ts
               await yieldAbortSettled;
             }
+            if (typeof activeSession.getSteeringMessages === "function") {
+              for (const text of activeSession.getSteeringMessages()) {
+                if (
+                  typeof text === "string" &&
+                  text.trim().length > 0 &&
+                  !unconsumedSteeredMessagesOnYield.includes(text)
+                ) {
+                  unconsumedSteeredMessagesOnYield.push(text);
+                }
+              }
+            }
             stripSessionsYieldArtifacts(activeSession);
             if (yieldMessage) {
               await persistSessionsYieldContextMessage(activeSession, yieldMessage);
@@ -3145,6 +3170,41 @@ export async function runEmbeddedAttempt(
         }
         clearActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
         params.abortSignal?.removeEventListener?.("abort", onAbort);
+        if (unconsumedSteeredMessagesOnYield.length > 0 && params.sessionKey?.trim()) {
+          const replaySessionKey = params.sessionKey.trim();
+          const replayMessages = unconsumedSteeredMessagesOnYield.slice();
+          void import("../../../gateway/call.js")
+            .then(async ({ callGateway }) => {
+              for (const [index, text] of replayMessages.entries()) {
+                const isSubagentAnnounce =
+                  text.includes("[Internal task completion event]") &&
+                  text.includes("source: subagent");
+                await callGateway({
+                  method: "agent",
+                  params: {
+                    sessionKey: replaySessionKey,
+                    message: text,
+                    deliver: false,
+                    ...(isSubagentAnnounce
+                      ? {
+                          inputProvenance: {
+                            kind: "inter_session",
+                            sourceChannel: "internal",
+                            sourceTool: "subagent_announce",
+                          },
+                        }
+                      : {}),
+                    idempotencyKey: `yield-steer-replay:${params.runId}:${index}`,
+                  },
+                });
+              }
+            })
+            .catch((err) => {
+              log.warn(
+                `failed to replay ${replayMessages.length} unconsumed steered message(s) after sessions_yield: runId=${params.runId} ${String(err)}`,
+              );
+            });
+        }
       }
 
       // The snapshot includes historical replies even when pre-prompt compaction

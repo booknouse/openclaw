@@ -18,15 +18,18 @@ import { compactionModelReference } from "../../agents/compaction-model-config.j
 import { getCompactionStatus } from "../../agents/compaction-status.js";
 import { resolveBwrapRuntimeAvailable } from "../../agents/exec-worker-client.js";
 import { getNativeCompactionFailure } from "../../agents/native-compaction-state.js";
+import { resolveSessionLane } from "../../agents/pi-embedded-runner/lanes.js";
 import { isEmbeddedPiRunActive } from "../../agents/pi-embedded.js";
 import {
   TRANSCRIPT_ROTATE_BYTES,
   TRANSCRIPT_HARD_BYTES,
 } from "../../agents/session-transcript-budget.js";
 import { stripToolResultDetails } from "../../agents/session-transcript-repair.js";
+import { hasPendingAnnounceForSession } from "../../agents/subagent-announce-queue.js";
 import { countActiveDescendantRuns } from "../../agents/subagent-registry.js";
 import { loadConfig } from "../../config/config.js";
 import { loadSessionStore } from "../../config/sessions.js";
+import { getQueueSize } from "../../process/command-queue.js";
 import { sanitizeUtf16Surrogates } from "../../utils.js";
 import { ErrorCodes, errorShape } from "../protocol/index.js";
 import { readBoundedSessionContext } from "../session-bounded-context.js";
@@ -90,8 +93,17 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
   ).find((path) => fs.existsSync(path));
   const budget = entry.contextTokens ?? cfg.agents?.defaults?.contextTokens;
   const reserve = cfg.agents?.defaults?.compaction?.background?.reserveTokens ?? 20_000;
+  const canonicalKey = target.canonicalKey ?? params.key;
+  const laneKeys = [params.key, target.canonicalKey, entry.sessionId].filter(
+    (id): id is string => typeof id === "string" && id.trim().length > 0,
+  );
+  const queued =
+    laneKeys.some((id) => getQueueSize(resolveSessionLane(id)) > 0) ||
+    hasPendingAnnounceForSession(canonicalKey);
   const running =
-    isEmbeddedPiRunActive(entry.sessionId) || getCompactionStatus(entry.sessionId).blocking;
+    isEmbeddedPiRunActive(entry.sessionId) ||
+    getCompactionStatus(entry.sessionId).blocking ||
+    queued;
   if (!file) {
     respond(
       true,
@@ -99,6 +111,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
         exists: true,
         sessionId: entry.sessionId,
         running,
+        queued,
         usedTokens: 0,
         contextTokens: budget,
         compaction: getCompactionStatus(entry.sessionId),
@@ -135,6 +148,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
       {
         ...body,
         running,
+        queued,
         contextTokens: budget,
         compaction,
         contextCapabilities: {
@@ -236,6 +250,7 @@ export const sessionsContext: GatewayRequestHandler = async ({ params, respond }
     exists: true,
     sessionId: entry.sessionId,
     running,
+    queued,
     usedTokens: used,
     contextTokens: budget,
     compactionCount:

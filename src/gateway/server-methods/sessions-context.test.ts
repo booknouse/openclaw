@@ -11,6 +11,12 @@ import {
 } from "../../agents/background-compaction-state.js";
 import { beginCompaction, endCompaction } from "../../agents/compaction-status.js";
 import { recordNativeCompactionResult } from "../../agents/native-compaction-state.js";
+import { resolveSessionLane } from "../../agents/pi-embedded-runner/lanes.js";
+import {
+  enqueueAnnounce,
+  resetAnnounceQueuesForTests,
+} from "../../agents/subagent-announce-queue.js";
+import { enqueueCommandInLane } from "../../process/command-queue.js";
 import { sessionsContext } from "./sessions-context.js";
 
 const fixture = vi.hoisted(() => ({
@@ -82,6 +88,7 @@ beforeEach(async () => {
   fixture.dedicated = false;
 });
 afterEach(async () => {
+  resetAnnounceQueuesForTests();
   cancelBackgroundCompaction(fixture.file);
   await fs.rm(dir, { recursive: true, force: true });
 });
@@ -292,5 +299,72 @@ it("sanitizes lone UTF-16 surrogates from persisted compaction summaries on hand
     expect(text).toContain("\ufffd...");
     expect(text).not.toContain("\ud83d...");
     expect((text as string & { isWellFormed: () => boolean }).isWellFormed()).toBe(true);
+  }
+});
+
+it("reports running and queued while an announce or run is queued in the session lane or announce queue", async () => {
+  fixture.background = false;
+  fixture.dedicated = true;
+  // Warm cache first to confirm queued/running stay live on cached hits too.
+  const initial = (await request({ key: "key" })).mock.calls[0][1];
+  expect(initial.running).toBe(false);
+  expect(initial.queued).toBe(false);
+
+  let releaseLane!: () => void;
+  const laneGate = new Promise<void>((resolve) => {
+    releaseLane = resolve;
+  });
+  let startedLane!: () => void;
+  const laneStarted = new Promise<void>((resolve) => {
+    startedLane = resolve;
+  });
+  const laneTask = enqueueCommandInLane(resolveSessionLane("key"), async () => {
+    startedLane();
+    await laneGate;
+  });
+  await laneStarted;
+  try {
+    const queuedInLane = (await request({ key: "key", handoff: true })).mock.calls[0][1];
+    expect(queuedInLane.queued).toBe(true);
+    expect(queuedInLane.running).toBe(true);
+    expect(queuedInLane.runtimeSafety.canRotate).toBe(false);
+    expect(queuedInLane).not.toHaveProperty("checkpoint");
+  } finally {
+    releaseLane();
+    await laneTask;
+  }
+
+  const afterLane = (await request({ key: "key" })).mock.calls[0][1];
+  expect(afterLane.queued).toBe(false);
+  expect(afterLane.running).toBe(false);
+
+  let releaseAnnounce!: () => void;
+  const announceGate = new Promise<void>((resolve) => {
+    releaseAnnounce = resolve;
+  });
+  enqueueAnnounce({
+    key: "key",
+    item: {
+      prompt: "[Internal task completion event]",
+      enqueuedAt: Date.now(),
+      sessionKey: "key",
+    },
+    settings: { mode: "followup", debounceMs: 0 },
+    send: async () => {
+      await announceGate;
+    },
+  });
+  try {
+    const queuedInAnnounce = (await request({ key: "key" })).mock.calls[0][1];
+    expect(queuedInAnnounce.queued).toBe(true);
+    expect(queuedInAnnounce.running).toBe(true);
+    expect(queuedInAnnounce.runtimeSafety.canRotate).toBe(false);
+  } finally {
+    releaseAnnounce();
+    await vi.waitFor(async () => {
+      const drained = (await request({ key: "key" })).mock.calls[0][1];
+      expect(drained.queued).toBe(false);
+      expect(drained.running).toBe(false);
+    });
   }
 });

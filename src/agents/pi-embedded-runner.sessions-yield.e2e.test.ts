@@ -392,3 +392,50 @@ it("does not start threshold compaction after yielding a high-context turn", asy
     yieldInputTokens = 1;
   }
 }, 30_000);
+
+it("refuses steering once sessions_yield has triggered so announces are not dropped during yield teardown", async () => {
+  const sessionId = "yield-steer-guard";
+  const sessionKey = "agent:test:yield-steer-guard";
+  const sessionFile = path.join(workspaceDir, "yield-steer-guard.jsonl");
+  const cfg = createEmbeddedPiRunnerOpenAiConfig(["mock-yield"]);
+  const announceText =
+    "OpenClaw runtime context (internal):\n" +
+    "[Internal task completion event]\n" +
+    "source: subagent\n" +
+    "session_key: agent:test:subagent:child-race\n" +
+    "status: completed successfully";
+
+  let steeredDuringYieldTeardown: boolean | null = null;
+  streamCallCount = 0;
+  responsePlan = ["toolUse"];
+
+  const result = await runEmbeddedPiAgent({
+    sessionId,
+    sessionKey,
+    sessionFile,
+    workspaceDir,
+    config: cfg,
+    prompt: "Yield while child completes.",
+    provider: "openai",
+    model: "mock-yield",
+    timeoutMs: 10_000,
+    agentDir,
+    runId: "yield-steer-guard-run",
+    enqueue: immediateEnqueue,
+    onAgentEvent: (event) => {
+      if (
+        event.stream === "tool" &&
+        event.data?.name === "sessions_yield" &&
+        event.data?.phase === "result" &&
+        steeredDuringYieldTeardown === null
+      ) {
+        steeredDuringYieldTeardown = queueEmbeddedPiMessage(sessionId, announceText);
+      }
+    },
+  });
+
+  expect(result.meta.stopReason).toBe("end_turn");
+  expect(streamCallCount).toBe(1);
+  expect(steeredDuringYieldTeardown).toBe(false);
+  expect(isEmbeddedPiRunActive(sessionId)).toBe(false);
+}, 30_000);

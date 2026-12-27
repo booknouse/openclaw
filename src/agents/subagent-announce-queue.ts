@@ -1,5 +1,6 @@
 import { type QueueDropPolicy, type QueueMode } from "../auto-reply/reply/queue.js";
 import { defaultRuntime } from "../runtime.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import {
   type DeliveryContext,
   deliveryContextKey,
@@ -58,7 +59,28 @@ type AnnounceQueueState = {
   consecutiveFailures: number;
 };
 
-const ANNOUNCE_QUEUES = new Map<string, AnnounceQueueState>();
+const ANNOUNCE_QUEUES_KEY = Symbol.for("openclaw.subagentAnnounceQueues");
+const ANNOUNCE_QUEUES = resolveGlobalSingleton(
+  ANNOUNCE_QUEUES_KEY,
+  () => new Map<string, AnnounceQueueState>(),
+);
+
+export function hasPendingAnnounceForSession(sessionKey: string): boolean {
+  const normalized = sessionKey.trim();
+  if (!normalized) {
+    return false;
+  }
+  const acctPrefix = `${normalized}:acct:`;
+  for (const [key, queue] of ANNOUNCE_QUEUES.entries()) {
+    if (key !== normalized && !key.startsWith(acctPrefix)) {
+      continue;
+    }
+    if (queue.draining || queue.items.length > 0 || queue.droppedCount > 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function resetAnnounceQueuesForTests() {
   // Test isolation: other suites may leave a draining queue behind in the worker.

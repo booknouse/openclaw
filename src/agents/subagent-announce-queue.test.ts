@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { enqueueAnnounce, resetAnnounceQueuesForTests } from "./subagent-announce-queue.js";
+import {
+  enqueueAnnounce,
+  hasPendingAnnounceForSession,
+  resetAnnounceQueuesForTests,
+} from "./subagent-announce-queue.js";
 
 function createRetryingSend() {
   const prompts: string[] = [];
@@ -164,5 +168,44 @@ describe("subagent-announce-queue", () => {
         process.env.OPENCLAW_TEST_FAST = previousFast;
       }
     }
+  });
+
+  it("reports pending announce queues for matching session keys and account-scoped keys", async () => {
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    let startedResolve!: () => void;
+    const sendStarted = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+
+    const sessionKey = "agent:yeteng:tenant:yeteng:web:conv-1:role:user";
+    expect(hasPendingAnnounceForSession(sessionKey)).toBe(false);
+
+    enqueueAnnounce({
+      key: `${sessionKey}:acct:default`,
+      item: {
+        prompt: "subagent completed",
+        enqueuedAt: Date.now(),
+        sessionKey,
+      },
+      settings: { mode: "followup", debounceMs: 0 },
+      send: async () => {
+        startedResolve();
+        await sendGate;
+      },
+    });
+
+    expect(hasPendingAnnounceForSession(sessionKey)).toBe(true);
+    expect(hasPendingAnnounceForSession("agent:other:web:conv-2")).toBe(false);
+
+    await sendStarted;
+    expect(hasPendingAnnounceForSession(sessionKey)).toBe(true);
+
+    releaseSend();
+    await vi.waitFor(() => {
+      expect(hasPendingAnnounceForSession(sessionKey)).toBe(false);
+    });
   });
 });

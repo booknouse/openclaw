@@ -2,6 +2,13 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.46
+
+### Gateway Session Queue Visibility & Subagent Yield Steering Safety
+
+- Gateway/sessions-context & agents/subagent-announce-queue: share `ANNOUNCE_QUEUES` via global singleton, expose `hasPendingAnnounceForSession()`, and include session-lane queue depth (`getQueueSize(resolveSessionLane(...)) > 0`) plus pending subagent announces in `sessions.context` (`queued` and `running`) so queued subagent completion announcements do not falsely report `running: false` or allow premature rotation.
+- Agents/pi-embedded-runner: reject `queueEmbeddedPiMessage()` steering once `sessions_yield` or abort starts (`!yieldDetected && !aborted`), and capture/clear unconsumed steered messages before `sessions_yield` abort so they are replayed via gateway `agent` instead of being silently dropped on yield teardown.
+
 ## 2026.3.13-cortex.45
 
 ### Exec Worker Shared Node Module Resolution
