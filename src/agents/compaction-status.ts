@@ -14,6 +14,7 @@ type RecordState = {
 const state = resolveGlobalSingleton(Symbol.for("openclaw.compactionStatus"), () => ({
   epoch: randomUUID(),
   version: 0,
+  evictedVersion: 0,
   sessions: new Map<string, RecordState>(),
 }));
 
@@ -27,7 +28,7 @@ export function getCompactionStatus(sessionId: string) {
       ? Math.min(...[...record.operations.values()].map((v) => v.startedAt))
       : undefined,
     updatedAt: record?.updatedAt,
-    version: record?.version ?? 0,
+    version: record?.version ?? state.evictedVersion ?? 0,
     epoch: state.epoch,
   };
 }
@@ -68,6 +69,7 @@ export function beginCompaction(
       !candidate.operations.size &&
       (state.sessions.size > 1024 || Date.now() - candidate.updatedAt > 1800000)
     ) {
+      state.evictedVersion = Math.max(state.evictedVersion ?? 0, candidate.version);
       state.sessions.delete(id);
     }
   }

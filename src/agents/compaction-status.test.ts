@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { onAgentEvent } from "../infra/agent-events.js";
 import { beginCompaction, endCompaction, getCompactionStatus } from "./compaction-status.js";
 
@@ -48,5 +48,31 @@ it("publishes the exact owning session key with monotonically increasing state r
     expect(end.version).toBeGreaterThan(start.version);
   } finally {
     stop();
+  }
+});
+
+it("keeps compaction version monotonic after evicting expired finished records", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    const evicted = randomUUID();
+    const op = beginCompaction(evicted, "agent:alice:tenant:alice:web:A");
+    endCompaction(evicted, op, "succeeded");
+    const finished = getCompactionStatus(evicted);
+
+    vi.advanceTimersByTime(1_800_001);
+    const other = randomUUID();
+    const otherOp = beginCompaction(other, "agent:alice:tenant:alice:web:B");
+    endCompaction(other, otherOp, "succeeded");
+
+    const afterEviction = getCompactionStatus(evicted);
+    expect(afterEviction).toMatchObject({ state: "idle", blocking: false });
+    expect(afterEviction.version).toBeGreaterThanOrEqual(finished.version);
+
+    const nextOp = beginCompaction(evicted, "agent:alice:tenant:alice:web:A");
+    expect(getCompactionStatus(evicted).version).toBeGreaterThan(afterEviction.version);
+    endCompaction(evicted, nextOp, "succeeded");
+  } finally {
+    vi.useRealTimers();
   }
 });

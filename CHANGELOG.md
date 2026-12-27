@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.48
+
+### Compaction Status Version Monotonicity
+
+- Agents/compaction-status: track a monotonic `evictedVersion` watermark when evicting expired/overflow finished session records and return `record?.version ?? state.evictedVersion ?? 0` from `getCompactionStatus()`, preventing evicted idle sessions from regressing `compaction.version` back to `0` on the same gateway `epoch` and blocking downstream SSE/UI unlock checks.
+
 ## 2026.3.13-cortex.47
 
 ### Transcript Persistence Guard
