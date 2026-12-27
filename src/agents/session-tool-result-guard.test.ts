@@ -1,7 +1,10 @@
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import { SessionManager } from "@mariozechner/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { installSessionToolResultGuard } from "./session-tool-result-guard.js";
+import {
+  HARD_MAX_TOOL_RESULT_DETAILS_BYTES,
+  installSessionToolResultGuard,
+} from "./session-tool-result-guard.js";
 import { castAgentMessage } from "./test-helpers/agent-message-fixtures.js";
 
 type AppendMessage = Parameters<SessionManager["appendMessage"]>[0];
@@ -517,5 +520,126 @@ describe("installSessionToolResultGuard", () => {
       (m) => (m as { toolCallId?: string }).toolCallId === "call_error",
     );
     expect(syntheticForError).toHaveLength(0);
+  });
+
+  it("preserves normal-sized toolResult details verbatim", () => {
+    const sm = SessionManager.inMemory();
+    installSessionToolResultGuard(sm);
+
+    sm.appendMessage(toolCallMessage);
+    sm.appendMessage(
+      asAppendMessage({
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Successfully replaced text." }],
+        details: { diff: "-old\n+new\n", firstChangedLine: 3 },
+        isError: false,
+        timestamp: Date.now(),
+      }),
+    );
+
+    const persisted = getPersistedMessages(sm).find((m) => m.role === "toolResult") as {
+      details?: Record<string, unknown>;
+    };
+    expect(persisted.details).toEqual({ diff: "-old\n+new\n", firstChangedLine: 3 });
+  });
+
+  it("caps oversized edit details.diff while preserving scalar metadata and valid UTF-16", () => {
+    const sm = SessionManager.inMemory();
+    installSessionToolResultGuard(sm);
+
+    // Simulate editing a multi-MB single-line HTML/emoji file producing a huge diff in details.
+    const hugeDiff = (" 3 <div>测试🚀" + "x".repeat(90)).repeat(20_000);
+    expect(Buffer.byteLength(hugeDiff, "utf8")).toBeGreaterThan(2 * 1024 * 1024);
+
+    sm.appendMessage(toolCallMessage);
+    sm.appendMessage(
+      asAppendMessage({
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Successfully replaced text in file-document.htm." }],
+        details: { diff: hugeDiff, firstChangedLine: 3 },
+        isError: false,
+        timestamp: Date.now(),
+      }),
+    );
+
+    const persisted = getPersistedMessages(sm).find((m) => m.role === "toolResult") as {
+      details?: Record<string, unknown>;
+    };
+    expect(persisted.details).toBeDefined();
+    expect(persisted.details?.firstChangedLine).toBe(3);
+    expect(persisted.details?.detailsTruncated).toBe(true);
+    expect(typeof persisted.details?.originalDetailsBytes).toBe("number");
+    expect(Number(persisted.details?.originalDetailsBytes)).toBeGreaterThan(2 * 1024 * 1024);
+    const diffText = typeof persisted.details?.diff === "string" ? persisted.details.diff : "";
+    expect(diffText).toContain("Details truncated during persistence");
+    // Ensure UTF-16 surrogate pairs are never split.
+    expect(diffText).not.toMatch(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+    );
+    expect(Buffer.byteLength(JSON.stringify(persisted.details), "utf8")).toBeLessThanOrEqual(
+      HARD_MAX_TOOL_RESULT_DETAILS_BYTES,
+    );
+  });
+
+  it("caps oversized array and many-key object details within the byte budget", () => {
+    const sm = SessionManager.inMemory();
+    installSessionToolResultGuard(sm);
+
+    sm.appendMessage(
+      asAppendMessage({
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "call_arr", name: "exec", arguments: {} },
+          { type: "toolCall", id: "call_obj", name: "exec", arguments: {} },
+        ],
+      }),
+    );
+    sm.appendMessage(
+      asAppendMessage({
+        role: "toolResult",
+        toolCallId: "call_arr",
+        toolName: "exec",
+        content: [{ type: "text", text: "ok" }],
+        details: Array.from({ length: 10_000 }, (_, i) => `item-${i}-${"a".repeat(20)}`),
+        isError: false,
+        timestamp: Date.now(),
+      }),
+    );
+    const manyKeys: Record<string, unknown> = { exitCode: 0 };
+    for (let i = 0; i < 4_000; i += 1) {
+      manyKeys[`k_${i}`] = `v_${i}_${"b".repeat(30)}`;
+    }
+    sm.appendMessage(
+      asAppendMessage({
+        role: "toolResult",
+        toolCallId: "call_obj",
+        toolName: "exec",
+        content: [{ type: "text", text: "ok" }],
+        details: manyKeys,
+        isError: false,
+        timestamp: Date.now(),
+      }),
+    );
+
+    const results = getPersistedMessages(sm).filter((m) => m.role === "toolResult") as Array<{
+      toolCallId?: string;
+      details?: Record<string, unknown>;
+    }>;
+    const arrResult = results.find((r) => r.toolCallId === "call_arr");
+    const objResult = results.find((r) => r.toolCallId === "call_obj");
+    expect(arrResult?.details?.detailsTruncated).toBe(true);
+    expect(arrResult?.details?.originalLength).toBe(10_000);
+    expect(Buffer.byteLength(JSON.stringify(arrResult?.details), "utf8")).toBeLessThanOrEqual(
+      HARD_MAX_TOOL_RESULT_DETAILS_BYTES,
+    );
+    expect(objResult?.details?.detailsTruncated).toBe(true);
+    expect(objResult?.details?.exitCode).toBe(0);
+    expect(Buffer.byteLength(JSON.stringify(objResult?.details), "utf8")).toBeLessThanOrEqual(
+      HARD_MAX_TOOL_RESULT_DETAILS_BYTES,
+    );
   });
 });

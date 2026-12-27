@@ -5,6 +5,7 @@ import type {
   PluginHookBeforeMessageWriteResult,
 } from "../plugins/types.js";
 import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+import { truncateUtf16Safe } from "../utils.js";
 import { costRemoteRuntime } from "./cost-remote-wait.js";
 import {
   HARD_MAX_TOOL_RESULT_CHARS,
@@ -18,19 +19,162 @@ const GUARD_TRUNCATION_SUFFIX =
   "\n\n⚠️ [Content truncated during persistence — original exceeded size limit. " +
   "Use offset/limit parameters or request specific sections for large content.]";
 
+const GUARD_DETAILS_TRUNCATION_SUFFIX =
+  "\n\n⚠️ [Details truncated during persistence — original exceeded size limit.]";
+
+export const HARD_MAX_TOOL_RESULT_DETAILS_BYTES = 64 * 1024;
+const MAX_DETAIL_STRING_BYTES = 16 * 1024;
+const MAX_DETAIL_CHILD_BYTES = 8 * 1024;
+const MAX_FALLBACK_SCALAR_KEYS = 16;
+const MAX_FALLBACK_SCALAR_STRING_BYTES = 256;
+
+function truncateStringToUtf8Bytes(text: string, maxBytes: number, suffix: string): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(64, maxBytes - suffixBytes);
+  let cutLen = Math.min(text.length, budget);
+  let head = truncateUtf16Safe(text, cutLen);
+  while (head.length > 0 && Buffer.byteLength(head, "utf8") > budget) {
+    const excessRatio = budget / Buffer.byteLength(head, "utf8");
+    cutLen = Math.max(0, Math.min(head.length - 1, Math.floor(head.length * excessRatio)));
+    head = truncateUtf16Safe(text, cutLen);
+  }
+  return head + suffix;
+}
+
+function serializedUtf8Bytes(value: unknown): number | null {
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? 0 : Buffer.byteLength(encoded, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function capToolResultDetails(msg: AgentMessage): AgentMessage {
+  const details = (msg as { details?: unknown }).details;
+  if (details === undefined || details === null) {
+    return msg;
+  }
+  const originalBytes = serializedUtf8Bytes(details);
+  if (originalBytes === null) {
+    return {
+      ...msg,
+      details: { detailsTruncated: true, reason: "unserializable_details" },
+    } as AgentMessage;
+  }
+  if (originalBytes <= HARD_MAX_TOOL_RESULT_DETAILS_BYTES) {
+    return msg;
+  }
+  if (typeof details === "string") {
+    return {
+      ...msg,
+      details: truncateStringToUtf8Bytes(
+        details,
+        HARD_MAX_TOOL_RESULT_DETAILS_BYTES,
+        GUARD_DETAILS_TRUNCATION_SUFFIX,
+      ),
+    } as AgentMessage;
+  }
+  if (Array.isArray(details)) {
+    return {
+      ...msg,
+      details: {
+        detailsTruncated: true,
+        originalDetailsBytes: originalBytes,
+        originalLength: details.length,
+      },
+    } as AgentMessage;
+  }
+  if (typeof details === "object") {
+    const record = details as Record<string, unknown>;
+    const cappedRecord: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (typeof value === "string") {
+        cappedRecord[key] =
+          Buffer.byteLength(value, "utf8") > MAX_DETAIL_STRING_BYTES
+            ? truncateStringToUtf8Bytes(
+                value,
+                MAX_DETAIL_STRING_BYTES,
+                GUARD_DETAILS_TRUNCATION_SUFFIX,
+              )
+            : value;
+        continue;
+      }
+      if (value === null || typeof value === "number" || typeof value === "boolean") {
+        cappedRecord[key] = value;
+        continue;
+      }
+      const childBytes = serializedUtf8Bytes(value);
+      if (childBytes !== null && childBytes <= MAX_DETAIL_CHILD_BYTES) {
+        cappedRecord[key] = value;
+      } else {
+        cappedRecord[key] = {
+          detailsTruncated: true,
+          ...(childBytes !== null ? { originalBytes: childBytes } : {}),
+        };
+      }
+    }
+    cappedRecord.detailsTruncated = true;
+    cappedRecord.originalDetailsBytes = originalBytes;
+
+    const cappedBytes = serializedUtf8Bytes(cappedRecord);
+    if (cappedBytes !== null && cappedBytes <= HARD_MAX_TOOL_RESULT_DETAILS_BYTES) {
+      return { ...msg, details: cappedRecord } as AgentMessage;
+    }
+
+    // Fallback for objects with many keys or combined fields still exceeding the budget.
+    const compact: Record<string, unknown> = {
+      detailsTruncated: true,
+      originalDetailsBytes: originalBytes,
+    };
+    let kept = 0;
+    for (const [key, value] of Object.entries(record)) {
+      if (kept >= MAX_FALLBACK_SCALAR_KEYS) {
+        break;
+      }
+      if (key === "detailsTruncated" || key === "originalDetailsBytes") {
+        continue;
+      }
+      if (
+        value === null ||
+        typeof value === "number" ||
+        typeof value === "boolean" ||
+        (typeof value === "string" &&
+          Buffer.byteLength(value, "utf8") <= MAX_FALLBACK_SCALAR_STRING_BYTES)
+      ) {
+        compact[key] = value;
+        kept += 1;
+      }
+    }
+    const compactBytes = serializedUtf8Bytes(compact);
+    return {
+      ...msg,
+      details:
+        compactBytes !== null && compactBytes <= HARD_MAX_TOOL_RESULT_DETAILS_BYTES
+          ? compact
+          : { detailsTruncated: true, originalDetailsBytes: originalBytes },
+    } as AgentMessage;
+  }
+  return msg;
+}
+
 /**
- * Truncate oversized text content blocks in a tool result message.
+ * Truncate oversized text content blocks and details metadata in a tool result message.
  * Returns the original message if under the limit, or a new message with
- * truncated text blocks otherwise.
+ * truncated content/details otherwise.
  */
 function capToolResultSize(msg: AgentMessage): AgentMessage {
   if ((msg as { role?: string }).role !== "toolResult") {
     return msg;
   }
-  return truncateToolResultMessage(msg, HARD_MAX_TOOL_RESULT_CHARS, {
+  const cappedContent = truncateToolResultMessage(msg, HARD_MAX_TOOL_RESULT_CHARS, {
     suffix: GUARD_TRUNCATION_SUFFIX,
     minKeepChars: 2_000,
   });
+  return capToolResultDetails(cappedContent);
 }
 
 function trimNonEmptyString(value: unknown): string | undefined {

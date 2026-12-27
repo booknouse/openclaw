@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.47
+
+### Transcript Persistence Guard
+
+- Agents/session-tool-result-guard: enforce a 64 KiB byte cap (`HARD_MAX_TOOL_RESULT_DETAILS_BYTES`) on persisted `toolResult.details` metadata (such as oversized single-line `edit` diffs), preserving scalar metadata and UTF-16 surrogate safety while preventing multi-MB JSONL records from triggering `record_too_large` scan failures or exhausting `TRANSCRIPT_HARD_BYTES`.
+
 ## 2026.3.13-cortex.46
 
 ### Gateway Session Queue Visibility & Subagent Yield Steering Safety
