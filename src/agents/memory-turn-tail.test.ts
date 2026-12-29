@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearMemoryTurnTailSeries,
   prepareMemoryTurnTail,
+  projectMemoryTurnTailSystemPrompt,
   wrapStreamWithMemoryTurnTail,
 } from "./memory-turn-tail.js";
 import { wrapStreamWithResponsesToolScope } from "./responses-tool-scope.js";
@@ -288,5 +289,71 @@ describe("turn-tail memory on the Responses wire", () => {
     );
     expect(JSON.stringify(compacted.input)).not.toContain("private A");
     expect(compacted.input.at(-1)).toEqual(memoryItem("post-compaction"));
+  });
+
+  it("projects wire-equivalent system prompt identically across MEMORY.md updates and reports resets", async () => {
+    const promptA = context([user("hi", 1)], "memory v1").systemPrompt!;
+    const promptB = context([user("hi", 1)], "memory v2 with more facts").systemPrompt!;
+    expect(projectMemoryTurnTailSystemPrompt(promptA, { path, memory: "memory v1" })).toBe(
+      projectMemoryTurnTailSystemPrompt(promptB, {
+        path,
+        memory: "memory v2 with more facts",
+      }),
+    );
+
+    const send = wireRequests();
+    const resets: string[] = [];
+    const sessionKey = "wire-reset-reasons";
+    const first = user("hello", 1);
+    const second = [first, assistant("ok"), user("next", 2)];
+
+    await send(
+      wrapStreamWithMemoryTurnTail(streamSimple, {
+        route: model,
+        sessionKey,
+        epoch: "e1",
+        path,
+        memory: "m1",
+        onReset: (r) => resets.push(r),
+      }),
+      context([first], "m1"),
+    );
+    await send(
+      wrapStreamWithMemoryTurnTail(streamSimple, {
+        route: model,
+        sessionKey,
+        epoch: "e2",
+        path,
+        memory: "m1",
+        onReset: (r) => resets.push(r),
+      }),
+      context(second, "m1"),
+    );
+    expect(resets).toEqual(["epoch_changed"]);
+
+    // Retain > 64 concurrent sessions without evicting the earliest session.
+    const seriesKeys: string[] = [];
+    for (let i = 0; i < 80; i += 1) {
+      const k = `wire-lru-${i}`;
+      seriesKeys.push(k);
+      await send(tail(k, "mem"), context([first], "mem"));
+    }
+    const lruResets: string[] = [];
+    await send(
+      wrapStreamWithMemoryTurnTail(streamSimple, {
+        route: model,
+        sessionKey: seriesKeys[0],
+        epoch: "initial",
+        path,
+        memory: "mem",
+        onReset: (r) => lruResets.push(r),
+      }),
+      context(second, "mem"),
+    );
+    expect(lruResets).toEqual([]);
+    for (const k of seriesKeys) {
+      clearMemoryTurnTailSeries(k);
+    }
+    clearMemoryTurnTailSeries(sessionKey);
   });
 });

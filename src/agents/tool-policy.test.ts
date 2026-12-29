@@ -129,6 +129,63 @@ describe("tool-policy", () => {
       "nodes",
     ]);
   });
+
+  it("preserves owner-only tool schemas when requested while still blocking execute() including fallback names", async () => {
+    const executed: string[] = [];
+    const tools = [
+      {
+        name: "read",
+        execute: async () => {
+          executed.push("read");
+          // oxlint-disable-next-line typescript/no-explicit-any
+          return { content: [], details: {} } as any;
+        },
+      },
+      {
+        name: "cron",
+        ownerOnly: true,
+        execute: async () => {
+          executed.push("cron");
+          // oxlint-disable-next-line typescript/no-explicit-any
+          return { content: [], details: {} } as any;
+        },
+      },
+      {
+        name: "nodes",
+        // No ownerOnly flag: matched strictly via OWNER_ONLY_TOOL_NAME_FALLBACKS.
+        execute: async () => {
+          executed.push("nodes");
+          // oxlint-disable-next-line typescript/no-explicit-any
+          return { content: [], details: {} } as any;
+        },
+      },
+      {
+        name: "whatsapp_login",
+        execute: async () => {
+          executed.push("whatsapp_login");
+          // oxlint-disable-next-line typescript/no-explicit-any
+          return { content: [], details: {} } as any;
+        },
+      },
+    ] as unknown as AnyAgentTool[];
+
+    const preserved = applyOwnerOnlyToolPolicy(tools, false, { preserveSchema: true });
+    expect(preserved.map((t) => t.name)).toEqual(["read", "cron", "nodes", "whatsapp_login"]);
+
+    await expect(
+      preserved[0].execute("c1", {}, undefined as never, undefined as never),
+    ).resolves.toBeDefined();
+    await expect(
+      preserved[1].execute("c2", {}, undefined as never, undefined as never),
+    ).rejects.toThrow("Tool restricted to owner senders.");
+    await expect(
+      preserved[2].execute("c3", {}, undefined as never, undefined as never),
+    ).rejects.toThrow("Tool restricted to owner senders.");
+    await expect(
+      preserved[3].execute("c4", {}, undefined as never, undefined as never),
+    ).rejects.toThrow("Tool restricted to owner senders.");
+    expect(executed).toEqual(["read"]);
+  });
 });
 
 describe("TOOL_POLICY_CONFORMANCE", () => {

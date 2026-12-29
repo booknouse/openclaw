@@ -17,7 +17,7 @@ export type { ToolProfileId } from "./tool-policy-shared.js";
 
 // Keep tool-policy browser-safe: do not import tools/common at runtime.
 function wrapOwnerOnlyToolExecution(tool: AnyAgentTool, senderIsOwner: boolean): AnyAgentTool {
-  if (tool.ownerOnly !== true || senderIsOwner || !tool.execute) {
+  if (!isOwnerOnlyTool(tool) || senderIsOwner || !tool.execute) {
     return tool;
   }
   return {
@@ -43,14 +43,27 @@ function isOwnerOnlyTool(tool: AnyAgentTool) {
   return tool.ownerOnly === true || isOwnerOnlyToolName(tool.name);
 }
 
-export function applyOwnerOnlyToolPolicy(tools: AnyAgentTool[], senderIsOwner: boolean) {
+export type OwnerOnlyToolPolicyOptions = {
+  /**
+   * Retain owner-only tool schemas while keeping execute() strictly blocked so
+   * internal continuations (e.g. subagent_announce, yield-steer-replay) inside
+   * an owner session do not churn tool schemas and bust prompt caches.
+   */
+  preserveSchema?: boolean;
+};
+
+export function applyOwnerOnlyToolPolicy(
+  tools: AnyAgentTool[],
+  senderIsOwner: boolean,
+  options?: OwnerOnlyToolPolicyOptions,
+) {
   const withGuard = tools.map((tool) => {
     if (!isOwnerOnlyTool(tool)) {
       return tool;
     }
     return wrapOwnerOnlyToolExecution(tool, senderIsOwner);
   });
-  if (senderIsOwner) {
+  if (senderIsOwner || options?.preserveSchema === true) {
     return withGuard;
   }
   return withGuard.filter((tool) => !isOwnerOnlyTool(tool));

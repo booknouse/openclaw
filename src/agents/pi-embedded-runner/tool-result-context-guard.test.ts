@@ -474,4 +474,61 @@ describe("installToolResultContextGuard", () => {
       clearToolResultContextGuardWatermark(cacheKey);
     }
   });
+
+  it("notifies onCompact only on newly compacted tool results and replays watermark even below budget", async () => {
+    const cacheKey = "test-session-oncompact-and-shrink-only";
+    clearToolResultContextGuardWatermark(cacheKey);
+    try {
+      const events: Array<{
+        compactedCount: number;
+        freedChars: number;
+        watermarkAdvanced: boolean;
+      }> = [];
+      const agentTurn1 = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentTurn1,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+        onCompact: (event) => events.push(event),
+      });
+      const turn1Messages: AgentMessage[] = [
+        makeUser("start"),
+        makeAssistant(),
+        makeToolResult("call_1", "1".repeat(8_000)),
+        makeAssistant(),
+        makeToolResult("call_2", "2".repeat(8_000)),
+        makeAssistant(),
+        makeToolResult("call_3", "3".repeat(2_000)),
+      ];
+      await agentTurn1.transformContext?.(turn1Messages, new AbortController().signal);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.compactedCount).toBe(1);
+      expect(events[0]?.watermarkAdvanced).toBe(true);
+
+      // Next turn reloads from disk with a smaller subset still under budget: watermark replays
+      // shrink-only to keep prefix byte-identical, without firing a new onCompact cache-break event.
+      const agentTurn2 = makeGuardableAgent();
+      installToolResultContextGuard({
+        agent: agentTurn2,
+        contextWindowTokens: 10_000,
+        stickyCacheKey: cacheKey,
+        onCompact: (event) => events.push(event),
+      });
+      const turn2Messages: AgentMessage[] = [
+        makeUser("start"),
+        makeAssistant(),
+        makeToolResult("call_1", "1".repeat(8_000)),
+        makeAssistant(),
+        makeToolResult("call_2", "2".repeat(2_000)),
+      ];
+      await agentTurn2.transformContext?.(turn2Messages, new AbortController().signal);
+      expect(getToolResultText(turn2Messages[2])).toBe(
+        PREEMPTIVE_TOOL_RESULT_COMPACTION_PLACEHOLDER,
+      );
+      expect(getToolResultText(turn2Messages[4])).toBe("2".repeat(2_000));
+      expect(events).toHaveLength(1);
+    } finally {
+      clearToolResultContextGuardWatermark(cacheKey);
+    }
+  });
 });

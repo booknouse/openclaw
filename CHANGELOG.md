@@ -2,6 +2,16 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.49
+
+### Prompt Cache Stability & Custom OpenAI Responses Cache Retention
+
+- Agents/ephemeral-context: inject single-turn `ephemeralContext` at the absolute tail of the `openai-responses` wire `payload.input` via `onPayload` (after `memory-turn-tail` and `responses-tool-scope`) instead of mutating `messages[lastUserIndex]`, keeping user turns byte-identical across active and historical replay and eliminating per-turn cache invalidation and `memory-turn-tail` `prefix_mismatch` resets.
+- Agents/memory-turn-tail & prompt-cache-observability: remove `params.senderId`, `params.agentAccountId`, and `params.authProfileId` from the `memory-turn-tail` epoch so internal continuations (`subagent_announce`, `yield-steer-replay`) keep existing memory anchors intact; increase `MAX_SERIES` from `64` to `1024`; project wire-equivalent system prompts (with `MEMORY.md` replaced by static guidance) into `beginPromptCacheObservation` to eliminate false-positive `systemPrompt` digest churn; and report `memoryTurnTail` / `contextGuard` runtime mutations in prompt-cache diagnostics.
+- Agents/tool-policy & pi-tools: fix `wrapOwnerOnlyToolExecution()` to guard all `isOwnerOnlyTool()` matches including `OWNER_ONLY_TOOL_NAME_FALLBACKS`; add `preserveSchema` support for `inter_session` internal continuations of owner/admin sessions so tool schemas stay constant across `subagent_announce` / `yield-steer-replay` while `execute()` remains blocked; and consistently omit `gateway`/`nodes` on `accessPolicy.role === "user"` sessions.
+- Agents/extra-params & openai-stream-wrappers: honor explicit `cacheRetention` (`"none" | "short" | "long"`) on custom `openai-responses` endpoints and `compat.supportsPromptCacheKey` models, emit `prompt_cache_retention: "24h"` for `cacheRetention: "long"` (unless `compat.supportsLongCacheRetention === false`), guard resolved `cacheRetention` against own-property `undefined` clobbering (`#106069`), and stop silently stepping down `thinkingLevel="max"` mid-turn unless `toolLoopReasoningEffort` is explicitly configured.
+- Agents/history-image-prune & tool-result-context-guard: preserve image blocks in the 3 most recent completed turns (`PRESERVE_RECENT_COMPLETED_IMAGE_TURNS = 3`, `#58038`), unconditionally replay existing session compaction watermarks on disk reload for shrink-only prefix stability, and emit `onCompact` diagnostics on new preemptive compactions.
+
 ## 2026.3.13-cortex.48
 
 ### Compaction Status Version Monotonicity

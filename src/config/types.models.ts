@@ -15,6 +15,8 @@ export type ModelApi = (typeof MODEL_APIS)[number];
 
 export type ModelCompatConfig = {
   supportsStore?: boolean;
+  supportsPromptCacheKey?: boolean;
+  supportsLongCacheRetention?: boolean;
   supportsDeveloperRole?: boolean;
   supportsReasoningEffort?: boolean;
   /** Accepted OpenAI-compatible effort values; none is exposed as thinking=off. */

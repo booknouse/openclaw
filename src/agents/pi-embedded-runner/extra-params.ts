@@ -25,6 +25,7 @@ import {
   createCodexDefaultTransportWrapper,
   createOpenAIDefaultTransportWrapper,
   createOpenAIFastModeWrapper,
+  createOpenAIResponsesCacheRetentionWrapper,
   createOpenAIResponsesContextManagementWrapper,
   createOpenAIServiceTierWrapper,
   resolveOpenAIFastMode,
@@ -107,10 +108,14 @@ function createStreamFnWithExtraParams(
   if (typeof extraParams.openaiWsWarmup === "boolean") {
     streamParams.openaiWsWarmup = extraParams.openaiWsWarmup;
   }
-  const cacheRetention = resolveCacheRetention(extraParams, provider);
-  if (cacheRetention) {
-    streamParams.cacheRetention = cacheRetention;
+  const initialCacheRetention = resolveCacheRetention(extraParams, provider);
+  if (initialCacheRetention) {
+    streamParams.cacheRetention = initialCacheRetention;
   }
+  const hasExplicitCacheRetention =
+    extraParams.cacheRetention === "none" ||
+    extraParams.cacheRetention === "short" ||
+    extraParams.cacheRetention === "long";
 
   // Extract OpenRouter provider routing preferences from extraParams.provider.
   // Injected into model.compat.openRouterRouting so pi-ai's buildParams sets
@@ -125,7 +130,7 @@ function createStreamFnWithExtraParams(
       ? (extraParams.provider as Record<string, unknown>)
       : undefined;
 
-  if (Object.keys(streamParams).length === 0 && !providerRouting) {
+  if (Object.keys(streamParams).length === 0 && !providerRouting && !hasExplicitCacheRetention) {
     return undefined;
   }
 
@@ -144,16 +149,28 @@ function createStreamFnWithExtraParams(
           compat: { ...model.compat, openRouterRouting: providerRouting },
         } as unknown as typeof model)
       : model;
+    const modelSupportsPromptCacheKey =
+      model.compat != null &&
+      typeof model.compat === "object" &&
+      (model.compat as { supportsPromptCacheKey?: unknown }).supportsPromptCacheKey === true;
+    const resolvedCallCacheRetention = resolveCacheRetention(
+      extraParams,
+      provider,
+      typeof model.api === "string" ? model.api : undefined,
+      modelSupportsPromptCacheKey,
+    );
+    const effectiveCacheRetention = options?.cacheRetention ?? resolvedCallCacheRetention;
     return underlying(effectiveModel, context, {
       ...streamParams,
       ...options,
+      // Re-assert resolved cacheRetention so an own `cacheRetention: undefined` on options does not clobber it.
+      ...(effectiveCacheRetention ? { cacheRetention: effectiveCacheRetention } : {}),
     });
   };
 
   return wrappedStreamFn;
 }
 
-const DEFAULT_TOOL_LOOP_STEP_DOWN_EFFORT = "high";
 const DEFAULT_TOOL_LOOP_STEP_DOWN_AFTER_STEPS = 4;
 const DEFAULT_TOOL_LOOP_STEP_DOWN_ELAPSED_RATIO = 0.4;
 
@@ -210,8 +227,6 @@ function resolveToolLoopStepDownPolicy(params: {
     targetEffort = normalized;
   } else if (rawTarget !== undefined) {
     log.warn(`ignoring invalid toolLoopReasoningEffort param: ${typeof rawTarget}`);
-  } else if (requestedEffort === "max") {
-    targetEffort = DEFAULT_TOOL_LOOP_STEP_DOWN_EFFORT;
   }
 
   if (!targetEffort || targetEffort === requestedEffort || !declared.includes(targetEffort)) {
@@ -663,6 +678,9 @@ export function applyExtraParamsToAgent(
   // Force `store=true` for direct OpenAI Responses models and auto-enable
   // server-side compaction for compatible OpenAI Responses payloads.
   agent.streamFn = createOpenAIResponsesContextManagementWrapper(agent.streamFn, merged);
+  // Forward explicit `cacheRetention: "long"` (`prompt_cache_retention: "24h"`) and
+  // `cacheRetention: "none"` for custom openai-responses endpoints.
+  agent.streamFn = createOpenAIResponsesCacheRetentionWrapper(agent.streamFn, merged);
 
   const rawParallelToolCalls = resolveAliasedParamValue(
     [resolvedExtraParams, override],

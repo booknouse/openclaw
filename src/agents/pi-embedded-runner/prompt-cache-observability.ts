@@ -11,6 +11,8 @@ import { resolveCacheRetention } from "./anthropic-stream-wrappers.js";
 
 export type PromptCacheChangeCode =
   | "cacheRetention"
+  | "contextGuard"
+  | "memoryTurnTail"
   | "midTurn"
   | "model"
   | "streamStrategy"
@@ -165,6 +167,8 @@ export function resolveObservedCacheRetention(params: {
   cfg?: OpenClawConfig;
   provider: string;
   modelId: string;
+  modelApi?: string | null;
+  supportsPromptCacheKey?: boolean;
   agentId?: string;
   streamParams?: Record<string, unknown>;
 }): "none" | "short" | "long" | undefined {
@@ -191,6 +195,8 @@ export function resolveObservedCacheRetention(params: {
   return resolveCacheRetention(
     Object.keys(merged).length > 0 ? merged : undefined,
     params.provider,
+    params.modelApi ?? undefined,
+    params.supportsPromptCacheKey,
   );
 }
 
@@ -267,6 +273,8 @@ export function completePromptCacheObservation(params: {
   callCacheReads?: readonly number[];
   /** True when compaction rebuilt session context during this attempt. */
   compactionOccurred?: boolean;
+  /** Runtime prefix mutations detected during this attempt (e.g. memory-turn-tail reset, context guard). */
+  runtimeChanges?: readonly PromptCacheChange[];
 }): PromptCacheBreak | null {
   const key = buildTrackerKey(params);
   const tracker = trackers.get(key);
@@ -299,15 +307,19 @@ export function completePromptCacheObservation(params: {
     return null;
   }
 
+  const runtimeChanges =
+    params.runtimeChanges && params.runtimeChanges.length > 0 ? [...params.runtimeChanges] : [];
+
   // 1. Cross-turn check against the first call of this attempt.
   if (
     previousCacheRead != null &&
     isMeaningfulCacheReadDrop(previousCacheRead, firstCallCacheRead)
   ) {
+    const combinedChanges = [...(pendingChanges ?? []), ...runtimeChanges];
     return {
       previousCacheRead,
       cacheRead: firstCallCacheRead,
-      changes: pendingChanges,
+      changes: combinedChanges.length > 0 ? combinedChanges : null,
     };
   }
 
@@ -324,6 +336,7 @@ export function completePromptCacheObservation(params: {
             code: "midTurn",
             detail: `call ${i} -> ${i + 1} within attempt`,
           },
+          ...runtimeChanges,
         ],
       };
     }

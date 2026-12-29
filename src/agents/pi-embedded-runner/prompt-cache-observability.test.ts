@@ -6,6 +6,7 @@ import {
   completePromptCacheObservation,
   extractAttemptCacheReadSequence,
   resetPromptCacheObservabilityForTest,
+  resolveObservedCacheRetention,
 } from "./prompt-cache-observability.js";
 
 describe("prompt-cache-observability (#60707)", () => {
@@ -200,5 +201,74 @@ describe("prompt-cache-observability (#60707)", () => {
     ] as unknown as AgentMessage[];
 
     expect(extractAttemptCacheReadSequence(messages)).toEqual([100_000]);
+  });
+
+  it("attributes runtimeChanges on both cross-turn and mid-turn drops and resolves openai-responses cacheRetention", () => {
+    beginPromptCacheObservation({
+      sessionId: "sess-runtime",
+      provider: "ddww",
+      modelId: "loongx-llm",
+      modelApi: "openai-responses",
+      cacheRetention: resolveObservedCacheRetention({
+        cfg: {
+          agents: {
+            defaults: {
+              models: {
+                "ddww/loongx-llm": { params: { cacheRetention: "long" } },
+              },
+            },
+          },
+        },
+        provider: "ddww",
+        modelId: "loongx-llm",
+        modelApi: "openai-responses",
+      }),
+      streamStrategy: "stream-simple:openai-responses",
+      systemPrompt: "stable",
+      toolNames: ["read"],
+    });
+    completePromptCacheObservation({
+      sessionId: "sess-runtime",
+      callCacheReads: [120_000],
+    });
+
+    beginPromptCacheObservation({
+      sessionId: "sess-runtime",
+      provider: "ddww",
+      modelId: "loongx-llm",
+      modelApi: "openai-responses",
+      cacheRetention: "long",
+      streamStrategy: "stream-simple:openai-responses",
+      systemPrompt: "stable",
+      toolNames: ["read"],
+    });
+    const crossTurnBreak = completePromptCacheObservation({
+      sessionId: "sess-runtime",
+      callCacheReads: [20_000],
+      runtimeChanges: [{ code: "memoryTurnTail", detail: "prefix_mismatch" }],
+    });
+    expect(crossTurnBreak?.changes).toEqual([
+      { code: "memoryTurnTail", detail: "prefix_mismatch" },
+    ]);
+
+    beginPromptCacheObservation({
+      sessionId: "sess-runtime",
+      provider: "ddww",
+      modelId: "loongx-llm",
+      modelApi: "openai-responses",
+      cacheRetention: "long",
+      streamStrategy: "stream-simple:openai-responses",
+      systemPrompt: "stable",
+      toolNames: ["read"],
+    });
+    const midTurnBreak = completePromptCacheObservation({
+      sessionId: "sess-runtime",
+      callCacheReads: [180_000, 20_000],
+      runtimeChanges: [{ code: "contextGuard", detail: "compacted 3 tool results" }],
+    });
+    expect(midTurnBreak?.changes).toEqual([
+      { code: "midTurn", detail: "call 1 -> 2 within attempt" },
+      { code: "contextGuard", detail: "compacted 3 tool results" },
+    ]);
   });
 });

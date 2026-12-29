@@ -191,54 +191,74 @@ function compactSingleToolResultInPlace(
   return after < before ? before - after : 0;
 }
 
+export type ToolResultContextGuardCompactionEvent = {
+  compactedCount: number;
+  freedChars: number;
+  watermarkAdvanced: boolean;
+};
+
+function replayStickyWatermarkInPlace(params: {
+  messages: AgentMessage[];
+  protectedStartIndex: number;
+  stickyCacheKey?: string;
+  cache: MessageCharEstimateCache;
+}): { freedChars: number; watermarkIndex: number } {
+  const { messages, protectedStartIndex, stickyCacheKey, cache } = params;
+  const priorWatermark = getStickyCompactionWatermark(stickyCacheKey);
+  if (!priorWatermark) {
+    return { freedChars: 0, watermarkIndex: -1 };
+  }
+  let watermarkIndex = -1;
+  for (let i = 0; i < protectedStartIndex; i++) {
+    if (getToolResultId(messages[i]) === priorWatermark) {
+      watermarkIndex = i;
+      break;
+    }
+  }
+  if (watermarkIndex < 0) {
+    clearToolResultContextGuardWatermark(stickyCacheKey);
+    return { freedChars: 0, watermarkIndex: -1 };
+  }
+  let freedChars = 0;
+  for (let i = 0; i <= watermarkIndex; i++) {
+    freedChars += compactSingleToolResultInPlace(messages[i], cache);
+  }
+  return { freedChars, watermarkIndex };
+}
+
 function compactExistingToolResultsInPlace(params: {
   messages: AgentMessage[];
   currentChars: number;
   contextBudgetChars: number;
   compactionTargetChars: number;
+  protectedStartIndex: number;
+  startIndex: number;
   stickyCacheKey?: string;
   cache: MessageCharEstimateCache;
+  onCompact?: (event: ToolResultContextGuardCompactionEvent) => void;
 }): number {
-  const { messages, contextBudgetChars, compactionTargetChars, stickyCacheKey, cache } = params;
+  const {
+    messages,
+    contextBudgetChars,
+    compactionTargetChars,
+    protectedStartIndex,
+    startIndex,
+    stickyCacheKey,
+    cache,
+    onCompact,
+  } = params;
   let remainingChars = params.currentChars;
   if (remainingChars <= contextBudgetChars) {
     return 0;
   }
 
   let reduced = 0;
-  const protectedStartIndex = resolveProtectedStartIndex(messages);
-
-  // Replay the session's prior compaction cut-point first so cross-turn reloads from disk
-  // keep a byte-identical prompt prefix whenever the prior cut-point still fits budget.
-  const priorWatermark = getStickyCompactionWatermark(stickyCacheKey);
-  if (priorWatermark) {
-    let watermarkIndex = -1;
-    for (let i = 0; i < protectedStartIndex; i++) {
-      if (getToolResultId(messages[i]) === priorWatermark) {
-        watermarkIndex = i;
-        break;
-      }
-    }
-    if (watermarkIndex >= 0) {
-      for (let i = 0; i <= watermarkIndex; i++) {
-        const freed = compactSingleToolResultInPlace(messages[i], cache);
-        if (freed > 0) {
-          reduced += freed;
-          remainingChars -= freed;
-        }
-      }
-      if (remainingChars <= contextBudgetChars) {
-        return reduced;
-      }
-    } else {
-      clearToolResultContextGuardWatermark(stickyCacheKey);
-    }
-  }
+  let newlyCompactedCount = 0;
 
   // Batch-compact historical tool results oldest-first down to compactionTargetChars
   // so subsequent tool steps stay under budget without mutating the prompt prefix every step.
   let lastHistoricalCompactedId: string | undefined;
-  for (let i = 0; i < protectedStartIndex; i++) {
+  for (let i = startIndex; i < protectedStartIndex; i++) {
     if (remainingChars <= compactionTargetChars) {
       break;
     }
@@ -246,6 +266,7 @@ function compactExistingToolResultsInPlace(params: {
     const freed = compactSingleToolResultInPlace(msg, cache);
     if (freed > 0) {
       reduced += freed;
+      newlyCompactedCount += 1;
       remainingChars -= freed;
       const id = getToolResultId(msg);
       if (id) {
@@ -267,8 +288,17 @@ function compactExistingToolResultsInPlace(params: {
     const freed = compactSingleToolResultInPlace(messages[i], cache);
     if (freed > 0) {
       reduced += freed;
+      newlyCompactedCount += 1;
       remainingChars -= freed;
     }
+  }
+
+  if (newlyCompactedCount > 0) {
+    onCompact?.({
+      compactedCount: newlyCompactedCount,
+      freedChars: reduced,
+      watermarkAdvanced: Boolean(lastHistoricalCompactedId),
+    });
   }
 
   return reduced;
@@ -302,6 +332,7 @@ function enforceToolResultContextBudgetInPlace(params: {
   compactionTargetChars: number;
   maxSingleToolResultChars: number;
   stickyCacheKey?: string;
+  onCompact?: (event: ToolResultContextGuardCompactionEvent) => void;
 }): void {
   const {
     messages,
@@ -309,6 +340,7 @@ function enforceToolResultContextBudgetInPlace(params: {
     compactionTargetChars,
     maxSingleToolResultChars,
     stickyCacheKey,
+    onCompact,
   } = params;
   const estimateCache = createMessageCharEstimateCache();
 
@@ -321,6 +353,16 @@ function enforceToolResultContextBudgetInPlace(params: {
     applyMessageMutationInPlace(message, truncated, estimateCache);
   }
 
+  const protectedStartIndex = resolveProtectedStartIndex(messages);
+  // Always replay an existing session compaction watermark before checking budget so
+  // disk reloads keep a shrink-only, byte-identical prefix across turns.
+  const { watermarkIndex } = replayStickyWatermarkInPlace({
+    messages,
+    protectedStartIndex,
+    stickyCacheKey,
+    cache: estimateCache,
+  });
+
   const currentChars = estimateContextChars(messages, estimateCache);
   if (currentChars <= contextBudgetChars) {
     return;
@@ -332,8 +374,11 @@ function enforceToolResultContextBudgetInPlace(params: {
     currentChars,
     contextBudgetChars,
     compactionTargetChars,
+    protectedStartIndex,
+    startIndex: watermarkIndex >= 0 ? watermarkIndex + 1 : 0,
     stickyCacheKey,
     cache: estimateCache,
+    onCompact,
   });
 }
 
@@ -341,6 +386,7 @@ export function installToolResultContextGuard(params: {
   agent: GuardableAgent;
   contextWindowTokens: number;
   stickyCacheKey?: string;
+  onCompact?: (event: ToolResultContextGuardCompactionEvent) => void;
 }): () => void {
   const contextWindowTokens = Math.max(1, Math.floor(params.contextWindowTokens));
   const contextBudgetChars = Math.max(
@@ -358,6 +404,7 @@ export function installToolResultContextGuard(params: {
     ),
   );
   const stickyCacheKey = params.stickyCacheKey?.trim() || undefined;
+  const onCompact = params.onCompact;
 
   // Agent.transformContext is private in pi-coding-agent, so access it via a
   // narrow runtime view to keep callsites type-safe while preserving behavior.
@@ -376,6 +423,7 @@ export function installToolResultContextGuard(params: {
       compactionTargetChars,
       maxSingleToolResultChars,
       stickyCacheKey,
+      onCompact,
     });
 
     return contextMessages;

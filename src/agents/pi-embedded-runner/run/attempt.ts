@@ -71,6 +71,7 @@ import { resolveMemoryPromptMode } from "../../memory-prompt-mode.js";
 import {
   clearMemoryTurnTailSeries,
   prepareMemoryTurnTail,
+  projectMemoryTurnTailSystemPrompt,
   wrapStreamWithMemoryTurnTail,
 } from "../../memory-turn-tail.js";
 import { resolveModelAuthMode } from "../../model-auth.js";
@@ -1556,6 +1557,7 @@ export async function runEmbeddedAttempt(
           senderUsername: params.senderUsername,
           senderE164: params.senderE164,
           senderIsOwner: params.senderIsOwner,
+          isInternalContinuation: params.inputProvenance?.kind === "inter_session",
           sessionKey: sandboxSessionKey,
           sessionId: params.sessionId,
           runId: params.runId,
@@ -1980,6 +1982,16 @@ export async function runEmbeddedAttempt(
         }
         activeSession.agent.clearSteeringQueue?.();
       };
+      const runtimePromptCacheChanges: PromptCacheChange[] = [];
+      const seenRuntimePromptCacheChanges = new Set<string>();
+      const recordRuntimePromptCacheChange = (change: PromptCacheChange) => {
+        const key = `${change.code}:${change.detail}`;
+        if (seenRuntimePromptCacheChanges.has(key)) {
+          return;
+        }
+        seenRuntimePromptCacheChanges.add(key);
+        runtimePromptCacheChanges.push(change);
+      };
       const toolResultGuardCacheKey = params.sessionId?.trim()
         ? `${params.sessionFile ?? ""}\0${params.sessionId.trim()}`
         : undefined;
@@ -1992,6 +2004,12 @@ export async function runEmbeddedAttempt(
           ),
         ),
         stickyCacheKey: toolResultGuardCacheKey,
+        onCompact: ({ compactedCount }) => {
+          recordRuntimePromptCacheChange({
+            code: "contextGuard",
+            detail: `compacted ${compactedCount} tool result${compactedCount === 1 ? "" : "s"}`,
+          });
+        },
       });
       const cacheTrace = createCacheTrace({
         cfg: params.config,
@@ -2431,13 +2449,16 @@ export async function runEmbeddedAttempt(
               params.model.provider,
               params.model.id,
               params.model.baseUrl,
-              params.authProfileId,
-              params.agentAccountId,
-              params.senderId,
               activeSession.sessionManager
                 .getBranch()
                 .findLast((entry) => entry.type === "compaction")?.id,
             ]),
+          onReset: (reason) => {
+            recordRuntimePromptCacheChange({
+              code: "memoryTurnTail",
+              detail: reason,
+            });
+          },
         });
       } else {
         clearMemoryTurnTailSeries(memorySession);
@@ -2714,6 +2735,14 @@ export async function runEmbeddedAttempt(
 
         if (cacheObservabilityEnabled) {
           const agentTransport = (activeSession.agent as { transport?: unknown }).transport;
+          const observedSystemPrompt = tailMemory
+            ? projectMemoryTurnTailSystemPrompt(systemPromptText, tailMemory)
+            : systemPromptText;
+          const supportsPromptCacheKey =
+            params.model.compat != null &&
+            typeof params.model.compat === "object" &&
+            (params.model.compat as { supportsPromptCacheKey?: unknown }).supportsPromptCacheKey ===
+              true;
           const cacheObservation = beginPromptCacheObservation({
             sessionId: params.sessionId,
             sessionKey: params.sessionKey,
@@ -2724,13 +2753,15 @@ export async function runEmbeddedAttempt(
               cfg: params.config,
               provider: params.provider,
               modelId: params.modelId,
+              modelApi: params.model.api,
+              supportsPromptCacheKey,
               agentId: sessionAgentId,
               streamParams: params.streamParams,
             }),
             thinkLevel: params.thinkLevel,
             streamStrategy,
             transport: typeof agentTransport === "string" ? agentTransport : undefined,
-            systemPrompt: systemPromptText,
+            systemPrompt: observedSystemPrompt,
             toolNames: promptCacheToolNames,
           });
           promptCacheChangesForTurn = cacheObservation.changes;
@@ -3235,6 +3266,7 @@ export async function runEmbeddedAttempt(
           usage: observedCacheUsage,
           callCacheReads,
           compactionOccurred: totalCompactionCount > 0,
+          runtimeChanges: runtimePromptCacheChanges,
         });
         if (cacheBreak) {
           const changeSummary =

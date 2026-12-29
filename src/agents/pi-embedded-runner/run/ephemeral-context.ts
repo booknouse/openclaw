@@ -49,11 +49,37 @@ function findLastUserMessageIndex(messages: readonly unknown[]): number {
   return -1;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function appendResponsesWireEphemeralContext(payload: unknown, block: string): unknown {
+  if (!isRecord(payload) || !Array.isArray(payload.input)) {
+    return payload;
+  }
+  return {
+    ...payload,
+    input: [
+      ...payload.input,
+      {
+        role: "user",
+        content: [{ type: "input_text", text: block }],
+      },
+    ],
+  };
+}
+
 /**
- * Attaches single-turn ephemeral context onto a shallow copy of the active
- * user turn inside streamFn right before LLM invocation. Persisted session
- * history, compaction inputs, and prompt prefixes before the active turn stay
- * untouched, preserving both prefix and intra-turn prompt cache hits.
+ * Attaches single-turn ephemeral context right before LLM invocation without
+ * persisting it to session history.
+ *
+ * For `openai-responses`, appends a standalone wire item at the absolute tail
+ * of `payload.input` inside `onPayload` (after outer wrappers such as
+ * `memory-turn-tail`), keeping all user turns byte-identical across active and
+ * historical replay so prefix prompt caches stay intact across turns.
+ *
+ * For other APIs, falls back to attaching onto a shallow copy of the pinned
+ * active user message.
  */
 export function wrapStreamFnWithEphemeralContext(params: {
   baseStreamFn: StreamFn;
@@ -65,11 +91,37 @@ export function wrapStreamFnWithEphemeralContext(params: {
   }
   const block = formatEphemeralContextBlock(normalized);
   let pinnedUserMessage: unknown = undefined;
+  let injectedIncrementalResponses = false;
 
   return (model, context, options) => {
     const messages = context?.messages;
     if (!Array.isArray(messages) || messages.length === 0) {
       return params.baseStreamFn(model, context, options);
+    }
+
+    if (model.api === "openai-responses") {
+      const previous = options?.onPayload;
+      return params.baseStreamFn(model, context, {
+        ...options,
+        onPayload(payload, currentModel) {
+          const replacement = previous?.(payload, currentModel);
+          const apply = (value: unknown) => {
+            if (!isRecord(value) || !Array.isArray(value.input)) {
+              return value;
+            }
+            if (value.previous_response_id != null) {
+              if (injectedIncrementalResponses) {
+                return value;
+              }
+              injectedIncrementalResponses = true;
+            }
+            return appendResponsesWireEphemeralContext(value, block);
+          };
+          return isRecord(replacement) && typeof replacement.then === "function"
+            ? Promise.resolve(replacement).then((resolved) => apply(resolved ?? payload))
+            : apply(replacement ?? payload);
+        },
+      });
     }
 
     let targetIndex =

@@ -63,6 +63,7 @@ import {
   applyOwnerOnlyToolPolicy,
   collectExplicitAllowlist,
   mergeAlsoAllowPolicy,
+  normalizeToolName,
   resolveToolProfilePolicy,
 } from "./tool-policy.js";
 import { resolveWorkspaceRoot } from "./workspace-dir.js";
@@ -77,6 +78,35 @@ const TOOL_DENY_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>>
 };
 const TOOL_DENY_FOR_XAI_PROVIDERS = new Set(["web_search"]);
 const MEMORY_FLUSH_ALLOWED_TOOL_NAMES = new Set(["read", "write"]);
+const NON_ADMIN_ACCESS_POLICY_DENIED_OWNER_TOOLS = new Set(["gateway", "nodes"]);
+const OWNER_SCHEMA_VISIBLE_MAX_SESSIONS = 1_024;
+const ownerSchemaVisibleBySession = new Map<string, boolean>();
+
+function rememberOwnerToolSchemaVisible(sessionKey: string): void {
+  ownerSchemaVisibleBySession.delete(sessionKey);
+  ownerSchemaVisibleBySession.set(sessionKey, true);
+  while (ownerSchemaVisibleBySession.size > OWNER_SCHEMA_VISIBLE_MAX_SESSIONS) {
+    const oldestKey = ownerSchemaVisibleBySession.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    ownerSchemaVisibleBySession.delete(oldestKey);
+  }
+}
+
+function hasRememberedOwnerToolSchemaVisible(sessionKey: string): boolean {
+  const value = ownerSchemaVisibleBySession.get(sessionKey);
+  if (value === true) {
+    ownerSchemaVisibleBySession.delete(sessionKey);
+    ownerSchemaVisibleBySession.set(sessionKey, true);
+    return true;
+  }
+  return false;
+}
+
+export function resetOwnerToolSchemaVisibilityForTest(): void {
+  ownerSchemaVisibleBySession.clear();
+}
 
 function normalizeMessageProvider(messageProvider?: string): string | undefined {
   const normalized = messageProvider?.trim().toLowerCase();
@@ -276,6 +306,12 @@ export function createOpenClawCodingTools(options?: {
   disableMessageTool?: boolean;
   /** Whether the sender is an owner (required for owner-only tools). */
   senderIsOwner?: boolean;
+  /**
+   * True when this run is an internal continuation on an existing session
+   * (e.g. subagent_announce or yield-steer-replay) where owner-only tool
+   * schemas should stay stable for prompt caching while execute() stays blocked.
+   */
+  isInternalContinuation?: boolean;
   /** Callback invoked when sessions_yield tool is called. */
   onYield?: (message: string) => Promise<void> | void;
 }): AnyAgentTool[] {
@@ -634,9 +670,29 @@ export function createOpenClawCodingTools(options?: {
     modelProvider: options?.modelProvider,
     modelId: options?.modelId,
   });
+  const toolsForSessionRole =
+    sessionAccessPolicy?.role === "user"
+      ? toolsForModelProvider.filter(
+          (tool) => !NON_ADMIN_ACCESS_POLICY_DENIED_OWNER_TOOLS.has(normalizeToolName(tool.name)),
+        )
+      : toolsForModelProvider;
   // Security: treat unknown/undefined as unauthorized (opt-in, not opt-out)
   const senderIsOwner = options?.senderIsOwner === true;
-  const toolsByAuthorization = applyOwnerOnlyToolPolicy(toolsForModelProvider, senderIsOwner);
+  const ownerSessionKey =
+    options?.sessionKey?.trim() && !isSubagentSessionKey(options.sessionKey)
+      ? options.sessionKey.trim()
+      : undefined;
+  if (senderIsOwner && ownerSessionKey) {
+    rememberOwnerToolSchemaVisible(ownerSessionKey);
+  }
+  const preserveOwnerOnlyToolSchema =
+    !senderIsOwner &&
+    options?.isInternalContinuation === true &&
+    ownerSessionKey !== undefined &&
+    (hasRememberedOwnerToolSchemaVisible(ownerSessionKey) || sessionAccessPolicy?.role === "admin");
+  const toolsByAuthorization = applyOwnerOnlyToolPolicy(toolsForSessionRole, senderIsOwner, {
+    preserveSchema: preserveOwnerOnlyToolSchema,
+  });
   const subagentFiltered = applyToolPolicyPipeline({
     tools: toolsByAuthorization,
     toolMeta: (tool) => getPluginToolMeta(tool),

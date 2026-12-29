@@ -123,7 +123,7 @@ describe("declared reasoning effort transport", () => {
     expect(observedEffort).toBe("low");
   });
 
-  it("steps down max effort one-way to high on the 4th tool continuation and never flips back", () => {
+  it("keeps max effort unchanged across tool continuations by default to preserve prompt cache", () => {
     const observedEfforts: Array<unknown> = [];
     const base: StreamFn = (m, _context, options) => {
       const payload: Record<string, unknown> = {};
@@ -133,6 +133,53 @@ describe("declared reasoning effort transport", () => {
     };
     const agent = { streamFn: base };
     applyExtraParamsToAgent(agent, config(), "ddww", model.id, undefined, "max", undefined, {
+      timeoutMs: 900_000,
+      now: () => 1_000,
+    });
+
+    const userContext = { messages: [{ role: "user" as const, content: "plan", timestamp: 1 }] };
+    const toolContext = {
+      messages: [
+        { role: "user" as const, content: "plan", timestamp: 1 },
+        {
+          role: "toolResult" as const,
+          toolCallId: "call_1",
+          toolName: "exec",
+          content: [{ type: "text" as const, text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ],
+    };
+
+    void agent.streamFn(model, userContext);
+    for (let i = 0; i < 6; i++) {
+      void agent.streamFn(model, toolContext);
+    }
+
+    expect(observedEfforts).toEqual(["max", "max", "max", "max", "max", "max", "max"]);
+  });
+
+  it("steps down max effort one-way to high on the 4th tool continuation when explicitly configured", () => {
+    const observedEfforts: Array<unknown> = [];
+    const base: StreamFn = (m, _context, options) => {
+      const payload: Record<string, unknown> = {};
+      options?.onPayload?.(payload, m);
+      observedEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
+      return {} as ReturnType<StreamFn>;
+    };
+    const stepDownCfg = config();
+    stepDownCfg.agents = {
+      defaults: {
+        models: {
+          [`ddww/${model.id}`]: {
+            params: { toolLoopReasoningEffort: "high" },
+          },
+        },
+      },
+    };
+    const agent = { streamFn: base };
+    applyExtraParamsToAgent(agent, stepDownCfg, "ddww", model.id, undefined, "max", undefined, {
       timeoutMs: 900_000,
       now: () => 1_000,
     });
@@ -165,7 +212,7 @@ describe("declared reasoning effort transport", () => {
     expect(observedEfforts).toEqual(["max", "max", "max", "max", "high", "high", "high"]);
   });
 
-  it("steps down max effort early when elapsed time reaches 40% of run timeout budget", () => {
+  it("steps down max effort early when elapsed time reaches 40% of run timeout budget if explicitly configured", () => {
     const observedEfforts: Array<unknown> = [];
     const base: StreamFn = (m, _context, options) => {
       const payload: Record<string, unknown> = {};
@@ -173,9 +220,19 @@ describe("declared reasoning effort transport", () => {
       observedEfforts.push((payload.reasoning as Record<string, unknown> | undefined)?.effort);
       return {} as ReturnType<StreamFn>;
     };
+    const stepDownCfg = config();
+    stepDownCfg.agents = {
+      defaults: {
+        models: {
+          [`ddww/${model.id}`]: {
+            params: { toolLoopReasoningEffort: "high" },
+          },
+        },
+      },
+    };
     let clockMs = 10_000;
     const agent = { streamFn: base };
-    applyExtraParamsToAgent(agent, config(), "ddww", model.id, undefined, "max", undefined, {
+    applyExtraParamsToAgent(agent, stepDownCfg, "ddww", model.id, undefined, "max", undefined, {
       timeoutMs: 900_000,
       now: () => clockMs,
     });
@@ -204,6 +261,93 @@ describe("declared reasoning effort transport", () => {
     void agent.streamFn(model, toolContext); // stays latched at high
 
     expect(observedEfforts).toEqual(["max", "max", "high", "high"]);
+  });
+
+  it("forwards prompt_cache_retention=24h for custom openai-responses models and resists undefined option clobber", async () => {
+    const cfg = config();
+    cfg.agents = {
+      defaults: {
+        models: {
+          [`ddww/${model.id}`]: {
+            params: { cacheRetention: "long" },
+          },
+        },
+      },
+    };
+
+    const agent = { streamFn: streamSimpleOpenAIResponses as StreamFn };
+    applyExtraParamsToAgent(agent, cfg, "ddww", model.id, undefined, "high");
+    let payload: Record<string, unknown> | undefined;
+    const stream = await agent.streamFn(
+      model,
+      { messages: [{ role: "user", content: "test", timestamp: 0 }] },
+      {
+        apiKey: "not-a-real-key",
+        sessionId: "sess-cache-24h",
+        // Own-property undefined must not clobber configured cacheRetention (#106069).
+        cacheRetention: undefined,
+        onPayload(value) {
+          payload = value as Record<string, unknown>;
+          throw new Error("STOP_BEFORE_NETWORK");
+        },
+      },
+    );
+    const result = await stream.result();
+    expect(result.errorMessage).toBe("STOP_BEFORE_NETWORK");
+    expect(payload?.prompt_cache_key).toBe("sess-cache-24h");
+    expect(payload?.prompt_cache_retention).toBe("24h");
+
+    // supportsLongCacheRetention: false suppresses prompt_cache_retention while keeping prompt_cache_key.
+    const disabledCompatModel = {
+      ...model,
+      compat: { supportsLongCacheRetention: false },
+    } as unknown as Model<"openai-responses">;
+    let disabledPayload: Record<string, unknown> | undefined;
+    const disabledStream = await agent.streamFn(
+      disabledCompatModel,
+      { messages: [{ role: "user", content: "test", timestamp: 0 }] },
+      {
+        apiKey: "not-a-real-key",
+        sessionId: "sess-cache-no-24h",
+        onPayload(value) {
+          disabledPayload = value as Record<string, unknown>;
+          throw new Error("STOP_BEFORE_NETWORK");
+        },
+      },
+    );
+    await disabledStream.result();
+    expect(disabledPayload?.prompt_cache_key).toBe("sess-cache-no-24h");
+    expect(disabledPayload?.prompt_cache_retention).toBeUndefined();
+
+    // cacheRetention: "none" strips both prompt_cache_key and prompt_cache_retention.
+    const noneCfg = config();
+    noneCfg.agents = {
+      defaults: {
+        models: {
+          [`ddww/${model.id}`]: {
+            params: { cacheRetention: "none" },
+          },
+        },
+      },
+    };
+    const noneAgent = { streamFn: streamSimpleOpenAIResponses as StreamFn };
+    applyExtraParamsToAgent(noneAgent, noneCfg, "ddww", model.id, undefined, "high");
+    let nonePayload: Record<string, unknown> | undefined;
+    const noneStream = await noneAgent.streamFn(
+      model,
+      { messages: [{ role: "user", content: "test", timestamp: 0 }] },
+      {
+        apiKey: "not-a-real-key",
+        sessionId: "sess-cache-none",
+        onPayload(value) {
+          nonePayload = value as Record<string, unknown>;
+          throw new Error("STOP_BEFORE_NETWORK");
+        },
+      },
+    );
+    await noneStream.result();
+    expect(nonePayload?.prompt_cache_key).toBeUndefined();
+    expect(nonePayload?.prompt_cache_retention).toBeUndefined();
   });
 
   it("keeps high effort unchanged across tool continuations and respects explicit opt-out", () => {

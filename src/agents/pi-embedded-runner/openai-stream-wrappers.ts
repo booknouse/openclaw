@@ -1,6 +1,7 @@
 import type { StreamFn } from "@mariozechner/pi-agent-core";
 import type { SimpleStreamOptions } from "@mariozechner/pi-ai";
 import { streamSimple } from "@mariozechner/pi-ai";
+import { resolveCacheRetention } from "./anthropic-stream-wrappers.js";
 import { log } from "./logger.js";
 import { streamWithPayloadPatch } from "./stream-payload-utils.js";
 
@@ -251,6 +252,52 @@ function applyOpenAIFastModePayloadOverrides(params: {
   ) {
     params.payloadObj.service_tier = "priority";
   }
+}
+
+export function createOpenAIResponsesCacheRetentionWrapper(
+  baseStreamFn: StreamFn | undefined,
+  extraParams: Record<string, unknown> | undefined,
+): StreamFn {
+  const underlying = baseStreamFn ?? streamSimple;
+  return (model, context, options) => {
+    if (model.api !== "openai-responses") {
+      return underlying(model, context, options);
+    }
+    const compat =
+      model.compat && typeof model.compat === "object"
+        ? (model.compat as {
+            supportsPromptCacheKey?: boolean;
+            supportsLongCacheRetention?: boolean;
+          })
+        : undefined;
+    const typedOptions = options as
+      | (SimpleStreamOptions & { cacheRetention?: "none" | "short" | "long" })
+      | undefined;
+    const effectiveRetention =
+      typedOptions?.cacheRetention ??
+      resolveCacheRetention(
+        extraParams,
+        typeof model.provider === "string" ? model.provider : "",
+        model.api,
+        compat?.supportsPromptCacheKey === true,
+      );
+    if (effectiveRetention !== "long" && effectiveRetention !== "none") {
+      return underlying(model, context, options);
+    }
+    if (effectiveRetention === "long" && compat?.supportsLongCacheRetention === false) {
+      return underlying(model, context, options);
+    }
+    return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
+      if (effectiveRetention === "none") {
+        delete payloadObj.prompt_cache_key;
+        delete payloadObj.prompt_cache_retention;
+        return;
+      }
+      if (payloadObj.prompt_cache_retention === undefined) {
+        payloadObj.prompt_cache_retention = "24h";
+      }
+    });
+  };
 }
 
 export function createOpenAIResponsesContextManagementWrapper(
