@@ -44,8 +44,10 @@ import { normalizeSpawnedRunMetadata } from "../agents/spawned-context.js";
 import { resolveAgentTimeoutMs } from "../agents/timeout.js";
 import { ensureAgentWorkspace } from "../agents/workspace.js";
 import { normalizeReplyPayload } from "../auto-reply/reply/normalize-reply.js";
+import { resolveSessionStablePromptContext } from "../auto-reply/reply/session-prompt-context.js";
 import {
   formatThinkingLevels,
+  normalizeReasoningLevel,
   normalizeThinkLevel,
   normalizeVerboseLevel,
   supportsThinkingLevel,
@@ -353,6 +355,20 @@ function runAgentAttempt(params: {
   );
   const bootstrapPromptWarningSignature =
     bootstrapPromptWarningSignaturesSeen[bootstrapPromptWarningSignaturesSeen.length - 1];
+  const explicitExtraSystemPrompt = params.opts.extraSystemPrompt?.trim()
+    ? params.opts.extraSystemPrompt
+    : undefined;
+  const stablePromptContext = resolveSessionStablePromptContext({
+    sessionKey: params.sessionKey,
+    sessionId: params.sessionId,
+    origin: params.sessionEntry?.origin,
+    chatType: params.sessionEntry?.chatType,
+    spawnedBy: params.spawnedBy,
+  });
+  const resolvedExtraSystemPrompt =
+    explicitExtraSystemPrompt ?? stablePromptContext?.extraSystemPrompt;
+  const resolvedOwnerNumbers = stablePromptContext?.ownerNumbers;
+  const resolvedReasoningLevel = normalizeReasoningLevel(params.sessionEntry?.reasoningLevel);
   if (isCliProvider(params.providerOverride, params.cfg)) {
     const cliSessionId = getCliSessionId(params.sessionEntry, params.providerOverride);
     const runCliWithSession = (nextCliSessionId: string | undefined) =>
@@ -369,7 +385,8 @@ function runAgentAttempt(params: {
         thinkLevel: params.resolvedThinkLevel,
         timeoutMs: params.timeoutMs,
         runId: params.runId,
-        extraSystemPrompt: params.opts.extraSystemPrompt,
+        extraSystemPrompt: resolvedExtraSystemPrompt,
+        ...(resolvedOwnerNumbers ? { ownerNumbers: resolvedOwnerNumbers } : {}),
         cliSessionId: nextCliSessionId,
         bootstrapPromptWarningSignaturesSeen,
         bootstrapPromptWarningSignature,
@@ -485,11 +502,13 @@ function runAgentAttempt(params: {
     authProfileIdSource: authProfileId ? params.sessionEntry?.authProfileOverrideSource : undefined,
     thinkLevel: params.resolvedThinkLevel,
     verboseLevel: params.resolvedVerboseLevel,
+    ...(resolvedReasoningLevel ? { reasoningLevel: resolvedReasoningLevel } : {}),
     timeoutMs: params.timeoutMs,
     runId: params.runId,
     lane: params.opts.lane,
     abortSignal: params.opts.abortSignal,
-    extraSystemPrompt: params.opts.extraSystemPrompt,
+    extraSystemPrompt: resolvedExtraSystemPrompt,
+    ...(resolvedOwnerNumbers ? { ownerNumbers: resolvedOwnerNumbers } : {}),
     inputProvenance: params.opts.inputProvenance,
     streamParams: params.opts.streamParams,
     agentDir: params.agentDir,

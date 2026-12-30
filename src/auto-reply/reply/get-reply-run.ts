@@ -43,6 +43,7 @@ import type { createModelSelectionState } from "./model-selection.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import { resolveQueueSettings } from "./queue.js";
 import { routeReply } from "./route-reply.js";
+import { rememberSessionStablePromptContext } from "./session-prompt-context.js";
 import { buildBareSessionResetPrompt } from "./session-reset-prompt.js";
 import { drainFormattedSystemEvents, ensureSkillSnapshot } from "./session-updates.js";
 import { resolveTypingMode } from "./typing-mode.js";
@@ -267,6 +268,9 @@ export async function runPreparedReply(
   const inboundMetaPrompt = buildInboundMetaSystemPrompt(
     isNewSession ? sessionCtx : { ...sessionCtx, ThreadStarterBody: undefined },
   );
+  const stableExtraSystemPrompt = [inboundMetaPrompt, groupChatContext, groupSystemPrompt]
+    .filter(Boolean)
+    .join("\n\n");
   const extraSystemPromptParts = [
     inboundMetaPrompt,
     groupChatContext,
@@ -479,6 +483,13 @@ export async function runPreparedReply(
     isNewSession,
   });
   const authProfileIdSource = sessionEntry?.authProfileOverrideSource;
+  const ownerNumbers = command.ownerList.length > 0 ? command.ownerList : undefined;
+  rememberSessionStablePromptContext({
+    sessionKey,
+    sessionId: sessionIdFinal,
+    extraSystemPrompt: stableExtraSystemPrompt || undefined,
+    ownerNumbers,
+  });
   const followupRun = {
     prompt: queuedBody,
     messageId: sessionCtx.MessageSidFull ?? sessionCtx.MessageSid,
@@ -537,7 +548,7 @@ export async function runPreparedReply(
       },
       timeoutMs,
       blockReplyBreak: resolvedBlockStreamingBreak,
-      ownerNumbers: command.ownerList.length > 0 ? command.ownerList : undefined,
+      ownerNumbers,
       inputProvenance: ctx.InputProvenance ?? sessionCtx.InputProvenance,
       ephemeralContext: ctx.EphemeralContext ?? sessionCtx.EphemeralContext,
       extraSystemPrompt: extraSystemPromptParts.join("\n\n") || undefined,

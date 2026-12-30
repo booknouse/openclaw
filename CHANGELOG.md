@@ -2,6 +2,12 @@
 
 Docs: https://docs.openclaw.ai
 
+## 2026.3.13-cortex.50
+
+### Cross-RPC System Prompt Cache Parity
+
+- Auto-reply & commands/agent: add bounded session-scoped stable prompt context (`rememberSessionStablePromptContext` / `resolveSessionStablePromptContext` keyed by normalized `sessionKey` and `sessionId`, with `SessionEntry.origin` fallback across restarts) so `agent` RPC internal continuations (`subagent_announce`, `sessions_send`) inherit the exact `openclaw.inbound_meta.v1` / stable group `extraSystemPrompt`, `ownerNumbers`, and persisted `reasoningLevel` used by `chat.send` on full-prompt sessions without polluting minimal-mode subagent/cron runs or explicit `extraSystemPrompt` overrides.
+
 ## 2026.3.13-cortex.49
 
 ### Prompt Cache Stability & Custom OpenAI Responses Cache Retention

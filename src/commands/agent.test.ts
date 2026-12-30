@@ -8,6 +8,11 @@ import { FailoverError } from "../agents/failover-error.js";
 import { loadModelCatalog } from "../agents/model-catalog.js";
 import * as modelSelectionModule from "../agents/model-selection.js";
 import { runEmbeddedPiAgent } from "../agents/pi-embedded.js";
+import { buildInboundMetaSystemPrompt } from "../auto-reply/reply/inbound-meta.js";
+import {
+  rememberSessionStablePromptContext,
+  resetSessionStablePromptContextForTest,
+} from "../auto-reply/reply/session-prompt-context.js";
 import * as commandSecretGatewayModule from "../cli/command-secret-gateway.js";
 import type { OpenClawConfig } from "../config/config.js";
 import * as configModule from "../config/config.js";
@@ -983,5 +988,157 @@ describe("agentCommand", () => {
 
       expect(runtime.log).toHaveBeenCalledWith("ok");
     });
+  });
+
+  it("preserves chat.send inbound metadata and reasoningLevel on inter_session agent RPC continuations", async () => {
+    resetSessionStablePromptContextForTest();
+    try {
+      await withTempHome(async (home) => {
+        const store = path.join(home, "sessions.json");
+        const sessionKey = "agent:main:webchat:cache-parity";
+        writeSessionStoreSeed(store, {
+          [sessionKey]: {
+            sessionId: "sid-webchat-1",
+            updatedAt: Date.now(),
+            chatType: "direct",
+            lastChannel: "webchat",
+            reasoningLevel: "on",
+            origin: {
+              label: "CortexAnalytics",
+              provider: "webchat",
+              surface: "webchat",
+              chatType: "direct",
+            },
+          },
+        });
+        mockConfig(home, store);
+
+        await agentCommandFromIngress(
+          {
+            message: "[Internal task completion event]",
+            sessionKey,
+            deliver: false,
+            senderIsOwner: false,
+            inputProvenance: {
+              kind: "inter_session",
+              sourceChannel: "internal",
+              sourceTool: "subagent_announce",
+            },
+          },
+          runtime,
+        );
+
+        const callArgs = getLastEmbeddedCall();
+        const expectedInboundMeta = buildInboundMetaSystemPrompt({
+          Provider: "webchat",
+          Surface: "webchat",
+          OriginatingChannel: "webchat",
+          ChatType: "direct",
+        });
+        expect(callArgs?.extraSystemPrompt).toBe(expectedInboundMeta);
+        expect(callArgs?.reasoningLevel).toBe("on");
+        expect(callArgs?.senderIsOwner).toBe(false);
+      });
+    } finally {
+      resetSessionStablePromptContextForTest();
+    }
+  });
+
+  it("prefers remembered session prompt context over origin and honors explicit extraSystemPrompt overrides", async () => {
+    resetSessionStablePromptContextForTest();
+    try {
+      await withTempHome(async (home) => {
+        const store = path.join(home, "sessions.json");
+        const sessionKey = "agent:main:webchat:remembered-parity";
+        writeSessionStoreSeed(store, {
+          [sessionKey]: {
+            sessionId: "sid-remembered-1",
+            updatedAt: Date.now(),
+            chatType: "group",
+            origin: {
+              provider: "telegram",
+              surface: "telegram",
+              chatType: "group",
+            },
+          },
+        });
+        mockConfig(home, store);
+
+        rememberSessionStablePromptContext({
+          sessionKey,
+          sessionId: "sid-remembered-1",
+          extraSystemPrompt: "remembered-inbound-plus-group-context",
+          ownerNumbers: ["telegram:42"],
+        });
+
+        await agentCommandFromIngress(
+          {
+            message: "subagent announce",
+            sessionKey,
+            deliver: false,
+            senderIsOwner: false,
+          },
+          runtime,
+        );
+
+        const inheritedCall = getLastEmbeddedCall();
+        expect(inheritedCall?.extraSystemPrompt).toBe("remembered-inbound-plus-group-context");
+        expect(inheritedCall?.ownerNumbers).toEqual(["telegram:42"]);
+
+        await agentCommandFromIngress(
+          {
+            message: "custom override",
+            sessionKey,
+            deliver: false,
+            senderIsOwner: false,
+            extraSystemPrompt: "explicit-override-prompt",
+          },
+          runtime,
+        );
+
+        const overrideCall = getLastEmbeddedCall();
+        expect(overrideCall?.extraSystemPrompt).toBe("explicit-override-prompt");
+      });
+    } finally {
+      resetSessionStablePromptContextForTest();
+    }
+  });
+
+  it("does not inject inbound metadata on subagent minimal-mode sessions", async () => {
+    resetSessionStablePromptContextForTest();
+    try {
+      await withTempHome(async (home) => {
+        const store = path.join(home, "sessions.json");
+        const sessionKey = "agent:main:subagent:child-1";
+        writeSessionStoreSeed(store, {
+          [sessionKey]: {
+            sessionId: "sid-subagent-1",
+            updatedAt: Date.now(),
+            spawnedBy: "agent:main:webchat:parent",
+            origin: {
+              provider: "webchat",
+              surface: "webchat",
+              chatType: "direct",
+            },
+          },
+        });
+        mockConfig(home, store);
+
+        await agentCommandFromIngress(
+          {
+            message: "wake child",
+            sessionKey,
+            deliver: false,
+            senderIsOwner: false,
+          },
+          runtime,
+        );
+
+        const callArgs = getLastEmbeddedCall();
+        expect(callArgs?.extraSystemPrompt).toBeUndefined();
+      });
+    } finally {
+      resetSessionStablePromptContextForTest();
+    }
   });
 });
